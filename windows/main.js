@@ -114,7 +114,7 @@ function setupUpdates() {
   setTimeout(check, 8000);
   setInterval(check, 4 * 60 * 60 * 1000);
   ipcMain.on('ktv:checkUpdate', check);
-  ipcMain.on('ktv:installUpdate', () => autoUpdater.quitAndInstall(true, true));
+  ipcMain.on('ktv:installUpdate', () => autoUpdater.quitAndInstall(false, true));
 }
 
 app.on('window-all-closed', () => app.quit());
