@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "hls.js": "^1.5.17",
-    "mpegts.js": "^1.7.3"
+    "mpegts.js": "^1.7.3",
+    "electron-updater": "^6.3.9"
   },
   "devDependencies": {
     "electron": "^33.2.1",
@@ -28,10 +29,17 @@
       "package.json",
       "renderer/**",
       "node_modules/hls.js/dist/hls.min.js",
-      "node_modules/mpegts.js/dist/mpegts.js"
+      "node_modules/mpegts.js/dist/mpegts.js",
+      "node_modules/**/*"
     ],
-    "directories": { "output": "dist", "buildResources": "build" },
-    "win": { "target": "nsis", "icon": "build/icon.png" },
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.png"
+    },
     "nsis": {
       "oneClick": true,
       "perMachine": false,
@@ -39,6 +47,12 @@
       "shortcutName": "Ktv",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://github.com/Kingtv2026/Kingtv/releases/download/windows"
+      }
+    ]
   }
 }

@@ -26,7 +26,9 @@ jobs:
 
       - name: Installer
         working-directory: windows
-        run: npm install --no-audit --no-fund
+        run: |
+          npm version 1.0.${{ github.run_number }} --no-git-tag-version --allow-same-version
+          npm install --no-audit --no-fund
 
       - name: Construire l'installateur
         working-directory: windows
@@ -43,4 +45,7 @@ jobs:
           body: |
             Ktv pour Windows — version ${{ github.run_number }}.
             Télécharge Ktv-Setup.exe et lance-le. Si Windows affiche « Windows a protégé votre ordinateur » : « Informations complémentaires » puis « Exécuter quand même ».
-          files: windows/dist/Ktv-Setup.exe
+          files: |
+            windows/dist/Ktv-Setup.exe
+            windows/dist/Ktv-Setup.exe.blockmap
+            windows/dist/latest.yml

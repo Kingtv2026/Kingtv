@@ -1,7 +1,7 @@
 // Ktv pour Windows : toute l'interface (licence, listes, direct, films, séries, lecteur).
 const LICENSE_API = 'https://kingtvquebec.ca/panel/api.php';
 const ACCOUNT_URL = 'https://kingtvquebec.ca/panel/compte.php';
-const KTV = window.ktv || { deviceId: 'web-' + Math.random().toString(16).slice(2), version: 'dev', os: '', setFullscreen() {}, onFullscreen() {} };
+const KTV = window.ktv || { deviceId: 'web-' + Math.random().toString(16).slice(2), version: 'dev', os: '', setFullscreen() {}, onFullscreen() {}, onUpdate() {}, checkUpdate() {}, installUpdate() {} };
 
 // ---------- Petits outils ----------
 const $app = document.getElementById('app');
@@ -444,7 +444,9 @@ function screenSettings() {
       lic.account ? h('div', { class: 'card' }, h('h3', {}, 'Mon compte en ligne'), h('p', { class: 'muted small' }, 'Gère tes appareils et tes listes de ton téléphone.'),
         h('p', {}, 'Code d’accès : ', h('b', {}, lic.account)), h('a', { href: `${ACCOUNT_URL}?code=${encodeURIComponent(lic.code)}&k=${encodeURIComponent(lic.account)}`, target: '_blank', class: 'btn' }, 'Ouvrir Mon compte')) : null,
       h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (films et séries)<br>← → : reculer / avancer de 10 s' })),
-      h('div', { class: 'card' }, h('h3', {}, 'À propos'), h('p', { class: 'muted small' }, `Ktv pour Windows · version ${KTV.version}`), h('p', { class: 'muted small' }, 'Ktv est un lecteur : aucun contenu n’est fourni.'),
+      h('div', { class: 'card' }, h('h3', {}, 'À propos'), h('p', { class: 'muted small' }, `Ktv pour Windows · version ${KTV.version}`),
+        h('button', { class: 'btn', style: { marginBottom: '10px' }, onclick: () => { updateAsked = true; if (updateState.state === 'ready') KTV.installUpdate(); else { toast('Recherche d’une mise à jour…'); KTV.checkUpdate(); } } }, 'Rechercher une mise à jour'),
+        h('p', { class: 'muted small' }, 'Les mises à jour se font toutes seules : Ktv te propose de redémarrer quand une nouvelle version est prête.'), h('p', { class: 'muted small' }, 'Ktv est un lecteur : aucun contenu n’est fourni.'),
         h('button', { class: 'btn danger', onclick: () => { if (confirm('Retirer la licence de cet ordinateur ?')) { store.del('license'); screenActivation(); } } }, 'Retirer la licence'))))));
 }
 
@@ -689,6 +691,27 @@ function tabSearch(main) {
   input.addEventListener('input', () => { clearTimeout(input._t); input._t = setTimeout(run, 400); });
   main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, 'Recherche'), input), out);
   input.focus();
+}
+
+// ---------- Mises à jour ----------
+let updateState = { state: 'idle' };
+let updateAsked = false;
+let updateBar = null;
+KTV.onUpdate(u => {
+  updateState = u;
+  if (u.state === 'ready') showUpdateBar();
+  else if (u.state === 'none' && updateAsked) toast('Ktv est à jour ✓');
+  else if (u.state === 'downloading' && updateAsked) toast('Nouvelle version trouvée : téléchargement…');
+  else if (u.state === 'error' && updateAsked) toast('Impossible de vérifier les mises à jour pour l’instant.');
+  updateAsked = false;
+});
+function showUpdateBar() {
+  if (updateBar) return;
+  updateBar = h('div', { class: 'banner', style: { position: 'fixed', left: '50%', bottom: '20px', transform: 'translateX(-50%)', margin: 0, zIndex: 90, maxWidth: '640px' } },
+    h('span', {}, '⬇️'), h('p', {}, `La version ${updateState.version || 'nouvelle'} de Ktv est prête.`),
+    h('button', { class: 'btn primary', onclick: () => KTV.installUpdate() }, 'Redémarrer maintenant'),
+    h('button', { class: 'btn', onclick: () => { updateBar.remove(); } }, 'Plus tard'));
+  document.body.append(updateBar);
 }
 
 // ---------- Démarrage ----------

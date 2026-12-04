@@ -6,4 +6,7 @@ contextBridge.exposeInMainWorld('ktv', {
   os: info.os,
   setFullscreen: on => ipcRenderer.send('ktv:fullscreen', on),
   onFullscreen: cb => ipcRenderer.on('fullscreen', (_e, on) => cb(on)),
+  onUpdate: cb => ipcRenderer.on('update', (_e, u) => cb(u)),
+  checkUpdate: () => ipcRenderer.send('ktv:checkUpdate'),
+  installUpdate: () => ipcRenderer.send('ktv:installUpdate'),
 });

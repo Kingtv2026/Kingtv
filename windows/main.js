@@ -3,6 +3,8 @@ const { app, BrowserWindow, ipcMain, session, shell, Menu } = require('electron'
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+let autoUpdater = null;
+try { ({ autoUpdater } = require('electron-updater')); } catch (e) {}
 
 // Identité unique pour les serveurs IPTV : la même pour la liste et la vidéo,
 // comme sur Android (un même compte vu avec deux applis différentes peut être bloqué).
@@ -93,6 +95,26 @@ app.whenReady().then(() => {
     if (win) win.setFullScreen(typeof on === 'boolean' ? on : !win.isFullScreen());
   });
   createWindow();
+  setupUpdates();
 });
+
+// ---------- Mises à jour automatiques ----------
+// Ktv vérifie au démarrage puis toutes les 4 heures. La nouvelle version se télécharge
+// en arrière-plan ; elle s'installe quand on clique « Redémarrer » ou à la fermeture de Ktv.
+function setupUpdates() {
+  if (!autoUpdater || !app.isPackaged) return;
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  const send = (k, v) => win && win.webContents.send('update', { state: k, version: v });
+  autoUpdater.on('update-available', i => send('downloading', i && i.version));
+  autoUpdater.on('update-not-available', () => send('none'));
+  autoUpdater.on('update-downloaded', i => send('ready', i && i.version));
+  autoUpdater.on('error', () => send('error'));
+  const check = () => autoUpdater.checkForUpdates().catch(() => {});
+  setTimeout(check, 8000);
+  setInterval(check, 4 * 60 * 60 * 1000);
+  ipcMain.on('ktv:checkUpdate', check);
+  ipcMain.on('ktv:installUpdate', () => autoUpdater.quitAndInstall(true, true));
+}
 
 app.on('window-all-closed', () => app.quit());
