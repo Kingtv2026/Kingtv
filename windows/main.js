@@ -104,17 +104,31 @@ app.whenReady().then(() => {
 function setupUpdates() {
   if (!autoUpdater || !app.isPackaged) return;
   autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // Ktv n'est pas signé : l'installation silencieuse de electron-updater peut être
+  // refusée par Windows. On lance plutôt l'installateur téléchargé, comme un double-clic,
+  // avec sa fenêtre normale, puis on ferme Ktv.
+  autoUpdater.autoInstallOnAppQuit = false;
+  let file = null;
   const send = (k, v) => win && win.webContents.send('update', { state: k, version: v });
   autoUpdater.on('update-available', i => send('downloading', i && i.version));
   autoUpdater.on('update-not-available', () => send('none'));
-  autoUpdater.on('update-downloaded', i => send('ready', i && i.version));
+  autoUpdater.on('update-downloaded', i => {
+    file = i && i.downloadedFile;
+    send('ready', i && i.version);
+  });
   autoUpdater.on('error', () => send('error'));
   const check = () => autoUpdater.checkForUpdates().catch(() => {});
   setTimeout(check, 8000);
   setInterval(check, 4 * 60 * 60 * 1000);
   ipcMain.on('ktv:checkUpdate', check);
-  ipcMain.on('ktv:installUpdate', () => autoUpdater.quitAndInstall(false, true));
+  ipcMain.on('ktv:installUpdate', async () => {
+    if (!file) return check();
+    const err = await shell.openPath(file);
+    if (err) {
+      // dernier recours : la méthode normale d'electron-updater
+      autoUpdater.quitAndInstall(false, true);
+      return;
+    }
+    setTimeout(() => app.quit(), 800);
+  });
 }
-
-app.on('window-all-closed', () => app.quit());
