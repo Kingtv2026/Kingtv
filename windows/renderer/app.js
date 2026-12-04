@@ -375,13 +375,27 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
       h('button', { class: 'btn primary', onclick: () => (live ? (tap ? playShift(bufPos()) : playLive(u, ttl)) : startVod(now())) }, '↻ Réessayer'));
   };
   // --- direct : pause, différé et enregistrement (une seule connexion au fournisseur) ---
+  // Le direct passe par la mémoire de Ktv dès qu'on ouvre une chaîne : on peut donc reculer
+  // jusqu'au moment où la chaîne a été ouverte (une heure au maximum), même sans avoir mis pause.
   let curUrl = url;
   let tap = null; // { id, t0, rec, recAt }
   let frozen = false; // direct sur pause
   let pausedPos = 0;
   let shiftAt = 0;
+  let ctBase = null; // heure du lecteur au début de la relecture
+  let lag = 0; // retard normal du direct (temps de connexion et de chargement), qui ne compte pas comme du différé
+  let measureLag = false;
+  let liveGen = 0; // change à chaque nouvelle chaîne : une réponse en retard est ignorée
+  const KEEP = 3540; // un peu moins que ce que la mémoire garde (1 h)
   const tapDur = () => (tap ? (Date.now() - tap.t0) / 1000 : 0);
-  const bufPos = () => (frozen ? pausedPos : shiftAt + (v.currentTime || 0));
+  const minPos = () => Math.max(0, tapDur() - KEEP);
+  const bufPos = () => (frozen ? pausedPos : shiftAt + (ctBase === null ? 0 : Math.max(0, (v.currentTime || 0) - ctBase)));
+  v.addEventListener('playing', () => {
+    if (ctBase !== null) return;
+    ctBase = v.currentTime || 0;
+    if (measureLag) { measureLag = false; lag = Math.max(0, tapDur() - bufPos()); }
+  });
+  const delayNow = () => (tap ? Math.max(0, tapDur() - bufPos() - lag) : 0);
   const tapCall = async (path, q) => {
     const u = media(path, q);
     if (!u) throw new Error('Fonction non disponible.');
@@ -406,13 +420,15 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     const t = tap;
     tap = null;
     tapCall('tap/set', { id: t.id, view: 0, rec: keepRec && t.rec ? 1 : 0 }).then(r => { if (r.saved) toast('Enregistrement gardé dans « Enregistrements » ✓'); }).catch(() => {});
-    if (keepRec && t.rec) addBgRec({ id: t.id, name: titleEl.textContent, recAt: t.recAt });
+    if (keepRec && t.rec) addBgRec({ id: t.id, name: titleEl.textContent, recAt: t.recAt, url: curUrl });
   };
-  const playShift = at => {
+  const playShift = (at, atLive = false) => {
     if (stop) stop();
     frozen = false;
+    measureLag = atLive;
     msg.hidden = true;
-    shiftAt = Math.max(0, at);
+    shiftAt = Math.max(minPos(), at);
+    ctBase = null;
     const u = media('shift.ts', { id: tap.id, at: shiftAt.toFixed(1) });
     stop = bindVideo(v, u, true, () => showError(curUrl, titleEl.textContent));
     v.play().catch(() => {});
@@ -435,14 +451,17 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   const liveResume = () => { if (frozen && tap) playShift(pausedPos); drawLive(); };
   const goLive = () => {
     if (!tap) { if (frozen) { frozen = false; playLive(curUrl, titleEl.textContent); } return; }
-    if (tap.rec) playShift(Math.max(0, tapDur() - 3)); // l'enregistrement continue : on relit la fin de la mémoire
-    else { dropTap(); frozen = false; playLive(curUrl, titleEl.textContent); }
+    playShift(Math.max(0, tapDur() - 3), true);
     drawLive();
   };
+  const isShifted = () => frozen || delayNow() > 6;
   const liveJump = d => {
     if (!tap) return;
-    const p = Math.max(0, bufPos() + d);
-    if (p >= tapDur() - 4) return goLive();
+    if (d > 0 && !isShifted()) return; // déjà au direct
+    const from = bufPos();
+    const p = Math.max(minPos(), from + d);
+    if (d < 0 && from - p < 1) return toast(tapDur() >= KEEP ? 'Ktv garde la dernière heure seulement.' : 'Début de la mémoire : Ktv garde ce que tu regardes depuis que la chaîne est ouverte.', 4000);
+    if (p >= tapDur() - lag - 4) return goLive();
     if (frozen) { pausedPos = p; drawLive(); } else playShift(p);
   };
   const recToggle = async () => {
@@ -456,7 +475,7 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
         // on lisait le fournisseur directement : on passe par la mémoire pour garder une seule connexion
         if (stop) { stop(); stop = null; }
         await startTap(true);
-        if (!frozen) playShift(0);
+        if (!frozen) playShift(0, true);
       }
       toast('⏺ Enregistrement commencé');
     } catch (e) { toast('Enregistrement impossible : ' + e.message); if (!tap && !frozen) playLive(curUrl, titleEl.textContent); }
@@ -464,8 +483,8 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   };
   const drawLive = () => {
     if (!live) return;
-    const delay = tap ? Math.max(0, tapDur() - bufPos()) : 0;
-    const shifted = frozen || delay > 6;
+    const delay = delayNow();
+    const shifted = isShifted();
     bPlay.textContent = frozen ? '▶' : '❚❚';
     bBack.hidden = !tap;
     bFwd.hidden = !tap || !shifted;
@@ -482,19 +501,44 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     bLive.onclick = goLive;
     bRec.onclick = recToggle;
   }
-  const playLive = (u, ttl) => {
-    if (stop) stop();
+  // Ouvre la chaîne en passant par la mémoire. Si la chaîne s'enregistre déjà en arrière-plan,
+  // on reprend cet enregistrement au lieu d'ouvrir une deuxième connexion.
+  const openBuffered = async (u, ttl, gen) => {
+    const bg = takeBgRec(u);
+    if (bg) {
+      try {
+        const info = await tapCall('tap/info', { id: bg.id });
+        await tapCall('tap/set', { id: bg.id, view: 1 });
+        if (gen !== liveGen) { tapCall('tap/set', { id: bg.id, view: 0 }).catch(() => {}); addBgRec(bg); return true; }
+        tap = { id: bg.id, t0: Date.now() - info.dur * 1000, rec: !!info.rec, recAt: bg.recAt };
+        playShift(Math.max(0, info.dur - 3), true);
+        return true;
+      } catch (e) { /* l'enregistrement est fini : on ouvre la chaîne normalement */ }
+    }
+    let r;
+    try { r = await tapCall('tap/start', { u, name: ttl, rec: 0 }); } catch (e) { return false; }
+    if (gen !== liveGen) { tapCall('tap/set', { id: r.id, view: 0 }).catch(() => {}); return true; }
+    tap = { id: r.id, t0: Date.now(), rec: false, recAt: 0 };
+    playShift(0, true);
+    return true;
+  };
+  const playLive = async (u, ttl) => {
+    if (stop) { stop(); stop = null; }
+    const gen = ++liveGen;
     msg.hidden = true;
     titleEl.textContent = ttl;
     curUrl = u;
+    frozen = false;
     v.removeAttribute('poster');
-    stop = bindVideo(v, u, true, () => showError(u, ttl));
-    drawLive();
     if (liveBox && channels) {
       const c = channels[i];
-      liveBox.replaceChildren(h('div', { style: { fontWeight: 700 } }, `${c.num}  ${c.name}`), h('div', { class: 'muted small' }, '↑ ↓ changer de chaîne · Échap revenir'));
+      liveBox.replaceChildren(h('div', { style: { fontWeight: 700 } }, `${c.num}  ${c.name}`), h('div', { class: 'muted small' }, '↑ ↓ changer de chaîne · ← reculer · Échap revenir'));
       shortEpg(src, c).then(e => { if (e[0] && channels[i] === c) liveBox.append(h('div', { style: { marginTop: '6px' } }, `${hhmm(e[0].start)} – ${hhmm(e[0].end)}  ${e[0].title}`)); });
     }
+    const buffered = !tap && (await openBuffered(u, ttl, gen));
+    if (gen !== liveGen) return;
+    if (!buffered && !tap) stop = bindVideo(v, u, true, () => showError(u, ttl)); // sans mémoire : directement chez le fournisseur
+    drawLive();
   };
   const startVod = at => {
     if (stop) stop();
@@ -583,8 +627,8 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     else if (live && tap && e.key === 'ArrowRight') { e.preventDefault(); liveJump(30); }
     else if (live && channels && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown')) {
       e.preventDefault();
-      if (tap?.rec && !confirm('Un enregistrement est en cours sur cette chaîne. L’arrêter pour changer de chaîne ?')) return;
-      dropTap();
+      if (tap?.rec) { dropTap(true); toast('⏺ L’enregistrement continue en arrière-plan. Pour l’arrêter : ⏹ en haut à droite.', 6000); }
+      else dropTap();
       frozen = false;
       i = (i + (e.key === 'ArrowUp' || e.key === 'PageUp' ? -1 : 1) + channels.length) % channels.length;
       playLive(channels[i].url, channels[i].name);
@@ -602,6 +646,7 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   playerCleanup = () => {
     window.removeEventListener('keydown', onKey, true);
     clearInterval(tick);
+    liveGen++; // une chaîne encore en train de s'ouvrir ne doit plus démarrer
     if (stop) stop();
     if (tap) dropTap(tap.rec && confirm('Un enregistrement est en cours. Le continuer en arrière-plan ?\n\nOK = continuer · Annuler = l’arrêter et le garder'));
     clearTimeout(idle);
@@ -615,6 +660,14 @@ function closePlayer() { if (playerCleanup) { const c = playerCleanup; playerCle
 const bgRecs = [];
 let bgBox = null;
 function addBgRec(r) { bgRecs.push(r); drawBgRecs(); }
+/** Retire et rend l'enregistrement en arrière-plan de cette chaîne, s'il y en a un. */
+function takeBgRec(url) {
+  const k = bgRecs.findIndex(r => r.url && r.url === url);
+  if (k < 0) return null;
+  const [r] = bgRecs.splice(k, 1);
+  drawBgRecs();
+  return r;
+}
 function drawBgRecs() {
   if (!bgBox) { bgBox = h('div', { class: 'bgrecs' }); document.body.append(bgBox); }
   bgBox.hidden = !bgRecs.length;
@@ -626,6 +679,17 @@ function drawBgRecs() {
     } }, '⏹ Arrêter'))));
 }
 setInterval(() => { if (bgRecs.length) drawBgRecs(); }, 1000);
+// un enregistrement en arrière-plan qui s'est arrêté tout seul (chaîne coupée, disque plein) disparaît de la liste
+setInterval(async () => {
+  for (const r of [...bgRecs]) {
+    const u = media('tap/info', { id: r.id });
+    if (!u) continue;
+    try {
+      const x = await (await fetch(u)).json();
+      if (!x.ok || !x.rec) { bgRecs.splice(bgRecs.indexOf(r), 1); drawBgRecs(); toast(`L’enregistrement de « ${r.name} » s’est arrêté. Il est dans « 📼 Enregistrements ».`, 6000); }
+    } catch {}
+  }
+}, 5000);
 
 // ---------- Contrôle parental ----------
 const ADULT_RE = /(\b(adult|adulte|adultes|adults|xxx|porn|porno|érotique|erotique|erotic|hentai)\b)|18\s*\+|\+\s*18|for adults/i;
@@ -777,7 +841,7 @@ function screenSettings() {
       serviceCard(),
       parentalCard(),
       crashCard(),
-      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (direct, films et séries)<br>← → : reculer 10 s / avancer 30 s<br>D : revenir au direct · R : enregistrer<br>L : langue et sous-titres · M : couper le son' })),
+      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (direct, films et séries)<br>← → : reculer 10 s / avancer 30 s (en direct : jusqu’à 1 h en arrière)<br>D : revenir au direct · R : enregistrer<br>L : langue et sous-titres · M : couper le son' })),
       h('div', { class: 'card' }, h('h3', {}, 'À propos'), h('p', { class: 'muted small' }, `Ktv pour Windows · version ${KTV.version}`),
         h('button', { class: 'btn', style: { marginBottom: '10px' }, onclick: () => { updateAsked = true; if (updateState.state === 'ready') KTV.installUpdate(); else { toast('Recherche d’une mise à jour…'); KTV.checkUpdate(); } } }, 'Rechercher une mise à jour'),
         h('p', { class: 'muted small' }, 'Les mises à jour se font toutes seules : Ktv te propose de redémarrer quand une nouvelle version est prête.'), h('p', { class: 'muted small' }, 'Ktv est un lecteur : aucun contenu n’est fourni.'),

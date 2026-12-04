@@ -178,12 +178,16 @@ function filterPath(s) {
 
 // ---------- Direct : pause (différé) et enregistrements ----------
 // Une seule connexion au fournisseur : quand on met le direct sur pause ou qu'on enregistre,
-// Ktv garde le flux dans un fichier et le lecteur relit ce fichier (au rythme réel).
+// Ktv garde le flux dans des fichiers et le lecteur relit ces fichiers (au rythme réel).
+// La mémoire est coupée en morceaux de 5 minutes ; on garde la dernière heure, pas plus,
+// pour pouvoir reculer sans remplir le disque.
+const SHIFT_KEEP = 3600; // secondes gardées pour reculer
+const SHIFT_SEG = 300; // durée d'un morceau
 const taps = new Map();
 function recDir() { const d = path.join(app.getPath('videos'), 'Ktv'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
 function inRecDir(f) { try { const r = path.resolve(String(f || '')); return r.toLowerCase().startsWith(recDir().toLowerCase() + path.sep.toLowerCase()) && /\.ts$/i.test(r); } catch (e) { return false; } }
 function cleanTemp() {
-  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^ktv-shift-\w+\.ts$/.test(f)) fs.unlink(path.join(os.tmpdir(), f), () => {}); } catch (e) {}
+  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^ktv-shift-[\w-]+\.ts$/.test(f)) fs.unlink(path.join(os.tmpdir(), f), () => {}); } catch (e) {}
 }
 function safeName(s) { return String(s || 'Chaîne').replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Chaîne'; }
 function stamp() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}h${p(d.getMinutes())}`; }
@@ -246,14 +250,37 @@ function closeTap(t) {
   t.out.end(() => t.tryDelete());
   taps.delete(t.id);
 }
+// nouveau morceau de mémoire, qui commence à l'octet « start » du flux
+function newSeg(t) {
+  const seg = { file: path.join(os.tmpdir(), `ktv-shift-${t.id}-${t.segs.length + t.dropped}.ts`), start: t.bytes, at: (Date.now() - t.t0) / 1000 };
+  if (t.out) t.out.end();
+  t.out = fs.createWriteStream(seg.file);
+  t.out.on('error', e => { t.error = 'Disque : ' + e.message; closeTap(t); });
+  t.segs.push(seg);
+}
+// on oublie les morceaux trop vieux (plus d'une heure)
+function dropOld(t) {
+  const now = (Date.now() - t.t0) / 1000;
+  while (t.segs.length > 1 && t.segs[1].at < now - SHIFT_KEEP) {
+    const old = t.segs.shift();
+    t.dropped++;
+    fs.unlink(old.file, () => {});
+    t.base = t.segs[0].start;
+    t.minAt = t.segs[0].at;
+    while (t.index.length > 2 && t.index[1][0] <= t.minAt) t.index.shift();
+  }
+}
 function tapStart(url, name, rec) {
   const id = crypto.randomBytes(6).toString('hex');
-  const file = path.join(os.tmpdir(), `ktv-shift-${id}.ts`);
-  const t = { id, url, name, file, bytes: 0, t0: Date.now(), index: [[0, 0]], view: true, closed: false, error: '', readers: 0, fails: 0, req: null, recOut: null, recFile: null };
-  t.out = fs.createWriteStream(file);
-  t.out.on('error', e => { t.error = 'Disque : ' + e.message; closeTap(t); });
-  t.tryDelete = () => { if (t.closed && t.readers <= 0) fs.unlink(file, () => {}); };
-  t.timer = setInterval(() => t.index.push([(Date.now() - t.t0) / 1000, t.bytes]), 1000);
+  const t = { id, url, name, segs: [], dropped: 0, base: 0, minAt: 0, out: null, bytes: 0, t0: Date.now(), index: [[0, 0]], view: true, closed: false, error: '', readers: 0, fails: 0, req: null, recOut: null, recFile: null };
+  newSeg(t);
+  t.tryDelete = () => { if (t.closed && t.readers <= 0) for (const s of t.segs) fs.unlink(s.file, () => {}); };
+  t.timer = setInterval(() => {
+    const now = (Date.now() - t.t0) / 1000;
+    t.index.push([now, t.bytes]);
+    if (now - t.segs[t.segs.length - 1].at >= SHIFT_SEG) newSeg(t);
+    dropOld(t);
+  }, 1000);
   let synced = false;
   const connect = () => openUrl(url, t, (err, res) => {
     if (t.closed) { if (res) res.destroy(); return; }
@@ -284,7 +311,7 @@ function tapStart(url, name, rec) {
 }
 function byteAt(t, sec) {
   const ix = t.index;
-  if (sec <= 0) return 0;
+  if (sec <= t.minAt) return t.base;
   const last = ix[ix.length - 1];
   if (sec >= last[0]) return t.bytes;
   let lo = 0, hi = ix.length - 1;
@@ -295,27 +322,47 @@ function byteAt(t, sec) {
 // relit la mémoire à partir de « at » secondes, au rythme où elle a été reçue
 function serveShift(t, at, req, res) {
   res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
-  let fd = null, closed = false;
-  try { fd = fs.openSync(t.file, 'r'); } catch (e) { return res.end(); }
+  let fd = null, fdFile = null, closed = false;
   t.readers++;
+  const closeFd = () => { if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} } fd = null; fdFile = null; };
   const done = () => {
     if (closed) return;
     closed = true;
-    try { fs.closeSync(fd); } catch (e) {}
+    closeFd();
     t.readers--;
     t.tryDelete();
   };
   req.on('close', done);
   res.on('close', done);
+  // le morceau qui contient l'octet « p » (ouvert au besoin)
+  const segAt = p => {
+    let k = t.segs.length - 1;
+    while (k > 0 && t.segs[k].start > p) k--;
+    const s = t.segs[k];
+    if (fdFile !== s.file) {
+      closeFd();
+      try { fd = fs.openSync(s.file, 'r'); fdFile = s.file; } catch (e) { fd = null; }
+    }
+    return { s, end: k + 1 < t.segs.length ? t.segs[k + 1].start : Infinity };
+  };
+  at = Math.max(at, t.minAt);
   let pos = byteAt(t, at);
-  try { const b = Buffer.alloc(188 * 3); const n = fs.readSync(fd, b, 0, b.length, pos); pos += syncIn(b.subarray(0, n)); } catch (e) {}
+  try {
+    const { s } = segAt(pos);
+    const b = Buffer.alloc(188 * 3);
+    const n = fs.readSync(fd, b, 0, b.length, pos - s.start);
+    pos += syncIn(b.subarray(0, n));
+  } catch (e) {}
   const t0 = Date.now();
   const buf = Buffer.alloc(512 * 1024);
   const pump = () => {
     if (closed) return;
+    if (pos < t.base) pos = t.base; // ce bout de mémoire est déjà oublié : on saute au plus vieux qui reste
     const target = Math.min(t.bytes, byteAt(t, at + (Date.now() - t0) / 1000 + 3));
     if (target > pos) {
-      fs.read(fd, buf, 0, Math.min(buf.length, target - pos), pos, (err, n) => {
+      const { s, end } = segAt(pos);
+      if (fd === null) return setTimeout(pump, 200);
+      fs.read(fd, buf, 0, Math.min(buf.length, target - pos, end - pos), pos - s.start, (err, n) => {
         if (closed) return;
         if (err || !n) return setTimeout(pump, 200);
         pos += n;
@@ -342,7 +389,7 @@ function tapRoute(u, req, res) {
     return serveShift(t, Number(q.get('at')) || 0, req, res);
   }
   if (!t) return json({ ok: false, error: 'Terminé' });
-  if (u.pathname === '/tap/info') return json({ ok: true, dur: (Date.now() - t.t0) / 1000, bytes: t.bytes, rec: !!t.recOut, recFile: t.recFile, error: t.error });
+  if (u.pathname === '/tap/info') return json({ ok: true, dur: (Date.now() - t.t0) / 1000, minAt: t.minAt, bytes: t.bytes, rec: !!t.recOut, recFile: t.recFile, error: t.error });
   if (u.pathname === '/tap/set') {
     let saved = null;
     if (q.has('view')) t.view = q.get('view') === '1';
