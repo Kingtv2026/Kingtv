@@ -116,3 +116,6 @@ input:focus,select:focus{border-color:var(--acc)}
 .ctime{font-variant-numeric:tabular-nums;color:#d3d8e6;font-size:14px;min-width:52px;text-align:center}
 .cseek{flex:1;accent-color:var(--acc);padding:0;border:0;background:none}
 .cvol{width:110px;accent-color:var(--acc);padding:0;border:0;background:none}
+/* les boutons du haut et la barre restent cliquables même pendant « Préparation du film… » */
+.player .msg{z-index:1}
+.player .hud,.player .cbar,.player .live{z-index:2}
