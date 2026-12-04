@@ -591,8 +591,24 @@ async function tabVod(main, kind) {
   const drawGrid = () => {
     const q = filter.value.trim().toLowerCase();
     const items = data.items.filter(it => (cat === '*' || it.cat === cat) && (!q || it.name.toLowerCase().includes(q)));
-    grid.replaceChildren(...(items.length ? items.slice(0, 600).map(it => posterCard(src, kind, it)) : [h('div', { class: 'empty' }, 'Rien ici.')]));
     grid.scrollTop = 0;
+    if (!items.length) return grid.replaceChildren(h('div', { class: 'empty' }, 'Rien ici.'));
+    // affichage par paquets de 120 : on ajoute la suite en descendant
+    let n = 0;
+    const sentinel = h('div', { class: 'more' });
+    const addMore = () => {
+      const frag = document.createDocumentFragment();
+      for (const it of items.slice(n, n + 120)) frag.append(posterCard(src, kind, it));
+      n += 120;
+      sentinel.before(frag);
+      if (n >= items.length) io.disconnect();
+    };
+    if (grid._io) grid._io.disconnect();
+    const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) addMore(); }, { root: grid, rootMargin: '800px' });
+    grid._io = io;
+    grid.replaceChildren(sentinel);
+    addMore();
+    io.observe(sentinel);
   };
   filter.addEventListener('input', () => { clearTimeout(filter._t); filter._t = setTimeout(drawGrid, 250); });
   drawCats();
@@ -600,8 +616,10 @@ async function tabVod(main, kind) {
   main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, title), filter), h('div', { class: 'body' }, catsCol, grid));
 }
 function posterCard(src, kind, it) {
+  // image chargée seulement quand l'affiche arrive à l'écran (loading=lazy)
+  const img = it.cover ? h('img', { src: it.cover, loading: 'lazy', decoding: 'async', alt: '', onerror: e => e.target.remove() }) : null;
   return h('div', { class: 'poster', onclick: () => (kind === 'movies' ? movieSheet(src, it) : seriesSheet(src, it)) },
-    h('div', { class: 'img', style: it.cover ? { backgroundImage: `url("${it.cover.replace(/"/g, '%22')}")` } : {} }, it.cover ? '' : it.name),
+    h('div', { class: 'img' }, it.name, img),
     h('div', { class: 't', title: it.name }, it.name));
 }
 function sheet(...kids) {
