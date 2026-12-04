@@ -109,24 +109,46 @@ app.whenReady().then(() => {
 // à Ktv ne sait pas lire : on passe par ffmpeg, qui garde l'image telle quelle et convertit
 // le son en AAC. Petit serveur sur l'ordinateur seulement (127.0.0.1).
 let mediaPort = 0;
+const LANGS = { fre: 'Français', fra: 'Français', fr: 'Français', eng: 'Anglais', en: 'Anglais', spa: 'Espagnol', es: 'Espagnol', ita: 'Italien', ger: 'Allemand', deu: 'Allemand', por: 'Portugais', ara: 'Arabe', jpn: 'Japonais', kor: 'Coréen', chi: 'Chinois', zho: 'Chinois', rus: 'Russe', und: '' };
 function probe(url) {
   return new Promise(resolve => {
     if (!ffmpegPath) return resolve({ ok: false });
     const p = spawn(ffmpegPath, ['-hide_banner', '-user_agent', IPTV_UA, '-i', url], { windowsHide: true });
     let err = '';
-    p.stderr.on('data', d => { err += d; if (err.length > 200000) p.kill(); });
+    p.stderr.on('data', d => { err += d; if (err.length > 300000) p.kill(); });
     const t = setTimeout(() => p.kill(), 20000);
     p.on('close', () => {
       clearTimeout(t);
-      const v = (err.match(/Stream #[^\n]*Video: (\w+)/) || [])[1] || '';
-      const a = (err.match(/Stream #[^\n]*Audio: (\w+)/) || [])[1] || '';
+      const lines = err.split(/\r?\n/);
+      const audio = [], subs = [];
+      let video = '', last = null;
+      for (const l of lines) {
+        const m = l.match(/Stream #\d+:\d+(?:\[\w+\])?(?:\((\w+)\))?: (Video|Audio|Subtitle): (\w+)/);
+        if (m) {
+          const lang = m[1] || '';
+          const item = { lang, name: LANGS[lang] !== undefined ? LANGS[lang] : lang, codec: m[3], title: '' };
+          if (m[2] === 'Video') { if (!video) video = m[3]; last = null; }
+          else if (m[2] === 'Audio') { item.index = audio.length; audio.push(item); last = item; }
+          else { item.index = subs.length; subs.push(item); last = item; }
+          continue;
+        }
+        const tm = l.match(/^\s+title\s+:\s+(.+)$/);
+        if (tm && last && !last.title) last.title = tm[1].trim().slice(0, 60);
+        if (/^\s*Stream #|^Output|^Input/.test(l)) last = null;
+      }
       const d = err.match(/Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/);
       const dur = d ? Number(d[1]) * 3600 + Number(d[2]) * 60 + Number(d[3]) : 0;
       const fmt = (err.match(/Input #0, ([\w,]+)/) || [])[1] || '';
-      resolve({ ok: !!(v || a), video: v, audio: a, duration: dur, format: fmt });
+      resolve({ ok: !!(video || audio.length), video, audio: audio[0] ? audio[0].codec : '', audios: audio, subs, duration: dur, format: fmt });
     });
   });
 }
+// échappement d'un nom de fichier pour le filtre « subtitles » (deux niveaux : option, puis graphe)
+function filterPath(s) {
+  const l1 = s.replace(/[\\':]/g, m => '\\' + m);
+  return l1.replace(/[\\'\[\],;]/g, m => '\\' + m);
+}
+const IMAGE_SUBS = /pgs|dvd_sub|dvb_sub|xsub|vobsub/i;
 function startMediaServer() {
   return new Promise((resolve, reject) => {
     const srv = http.createServer(async (req, res) => {
@@ -138,17 +160,31 @@ function startMediaServer() {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         return res.end(JSON.stringify(info));
       }
-      if (u.pathname !== '/play' || !ffmpegPath) { res.writeHead(404); return res.end(); }
+      if (u.pathname !== '/play.ts' || !ffmpegPath) { res.writeHead(404); return res.end(); }
       const t = Math.max(0, Number(u.searchParams.get('t')) || 0);
-      const copyVideo = u.searchParams.get('v') !== 'x264';
-      const args = ['-hide_banner', '-loglevel', 'error', '-user_agent', IPTV_UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'];
+      const aIdx = Math.max(0, Number(u.searchParams.get('a')) || 0);
+      const sIdx = u.searchParams.get('s');
+      const sCodec = u.searchParams.get('sc') || '';
+      const burn = sIdx !== null && sIdx !== '' && sIdx !== '-1';
+      const copyVideo = u.searchParams.get('v') !== 'x264' && !burn;
+      const args = ['-hide_banner', '-loglevel', 'error', '-user_agent', IPTV_UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-fflags', '+genpts'];
       if (t > 0) args.push('-ss', String(t));
-      args.push('-i', src, '-map', '0:v:0?', '-map', '0:a:0?', '-sn', '-dn');
+      args.push('-i', src);
+      if (burn && IMAGE_SUBS.test(sCodec)) {
+        args.push('-filter_complex', `[0:v:0][0:s:${Number(sIdx)}]overlay[v]`, '-map', '[v]');
+      } else {
+        args.push('-map', '0:v:0?');
+        if (burn) {
+          // sous-titres texte : on remet l'heure du film le temps de les dessiner, pour qu'ils tombent au bon moment
+          args.push('-vf', `setpts=PTS+${t}/TB,subtitles=${filterPath(src)}:si=${Number(sIdx)},setpts=PTS-STARTPTS`);
+        }
+      }
+      args.push('-map', `0:a:${aIdx}?`, '-sn', '-dn');
       if (copyVideo) args.push('-c:v', 'copy');
-      else args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
-      args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+      else args.push('-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-pix_fmt', 'yuv420p');
+      args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-af', 'aresample=async=1000', '-f', 'mpegts', '-muxdelay', '0', 'pipe:1');
       const p = spawn(ffmpegPath, args, { windowsHide: true });
-      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
       p.stdout.pipe(res);
       p.stderr.resume();
       const stop = () => { try { p.kill('SIGKILL'); } catch (e) {} };

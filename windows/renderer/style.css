@@ -119,3 +119,8 @@ input:focus,select:focus{border-color:var(--acc)}
 /* les boutons du haut et la barre restent cliquables même pendant « Préparation du film… » */
 .player .msg{z-index:1}
 .player .hud,.player .cbar,.player .live{z-index:2}
+.player .cmenu{position:absolute;right:24px;bottom:90px;z-index:3;background:rgba(10,14,26,.96);border:1px solid var(--line);border-radius:14px;padding:8px;min-width:240px;max-height:60vh;overflow:auto}
+.player.idle .cmenu{opacity:1}
+.chead{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--mut);padding:8px 10px 4px}
+.crow{display:block;width:100%;text-align:left;border:0;background:none;color:#fff;padding:9px 10px;border-radius:9px;cursor:pointer;font-weight:600}
+.crow:hover{background:rgba(255,255,255,.1)}.crow.on{color:var(--cyan)}

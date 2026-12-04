@@ -284,19 +284,22 @@ const media = (path, q) => {
   const port = KTV.mediaPort ? KTV.mediaPort() : 0;
   return port ? `http://127.0.0.1:${port}/${path}?${new URLSearchParams(q)}` : null;
 };
-/** Comment lire un film : directement, ou par ffmpeg (son Dolby, .mkv, .avi…). */
+/** Comment lire un film : directement, ou par ffmpeg (son Dolby, .mkv, .avi, plusieurs langues…). */
 async function planVod(url) {
   const probeUrl = media('probe', { u: url });
-  if (!probeUrl) return { mode: 'direct' };
+  if (!probeUrl) return { mode: 'direct', audios: [], subs: [] };
   let info = null;
   try { info = await (await fetch(probeUrl)).json(); } catch {}
-  if (!info || !info.ok) return { mode: 'direct' };
+  if (!info || !info.ok) return { mode: 'direct', audios: [], subs: [] };
   const v = (info.video || '').toLowerCase(), au = (info.audio || '').toLowerCase(), f = (info.format || '').toLowerCase();
   const goodV = ['h264', 'hevc'].includes(v);
   const goodA = !au || ['aac', 'mp3', 'opus', 'vorbis'].includes(au);
-  if (goodV && goodA && /mp4|mov/.test(f) && v === 'h264') return { mode: 'direct', duration: info.duration };
-  return { mode: 'proxy', duration: info.duration, x264: !goodV };
+  const audios = info.audios || [], subs = info.subs || [];
+  const base = { duration: info.duration, audios, subs, x264: !goodV };
+  if (goodV && goodA && /mp4|mov/.test(f) && v === 'h264' && audios.length <= 1) return { ...base, mode: 'direct' };
+  return { ...base, mode: 'proxy' };
 }
+const trackName = (t, i, kind) => [t.name || t.lang || (kind === 'a' ? 'Piste ' + (i + 1) : 'Sous-titres ' + (i + 1)), t.title && t.title !== t.name ? '· ' + t.title : '', t.codec ? `(${t.codec.toUpperCase()})` : ''].filter(Boolean).join(' ');
 
 /** Lecteur plein écran. Direct : ↑ ↓ pour changer de chaîne. Films : barre de contrôle. Échap pour revenir. */
 function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
@@ -319,11 +322,13 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   const bMute = h('button', { class: 'cbtn', title: 'Son (M)' }, '🔊');
   const vol = h('input', { type: 'range', min: 0, max: 100, value: Math.round(v.volume * 100), class: 'cvol' });
   const bFull = h('button', { class: 'cbtn', title: 'Plein écran (F)', onclick: () => KTV.setFullscreen() }, '⛶');
-  const bar = h('div', { class: 'cbar' }, live ? null : [bPlay, bBack, bFwd, tNow, seek, tDur], live ? h('div', { style: { flex: 1 } }) : null, bMute, vol, bFull);
+  const bLang = h('button', { class: 'cbtn', title: 'Langue et sous-titres (L)', hidden: true }, '🗣 Langue');
+  const langMenu = h('div', { class: 'cmenu', hidden: true });
+  const bar = h('div', { class: 'cbar' }, live ? null : [bPlay, bBack, bFwd, tNow, seek, tDur], live ? h('div', { style: { flex: 1 } }) : null, bLang, bMute, vol, bFull);
 
   const root = h('div', { class: 'player' }, v,
     h('div', { class: 'hud' }, h('button', { class: 'btn', onclick: closePlayer }, '← Retour'), titleEl),
-    liveBox, bar, msg);
+    liveBox, bar, langMenu, msg);
   document.body.append(root);
 
   // --- son ---
@@ -337,7 +342,23 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   let offset = 0; // films lus par ffmpeg : position de départ du flux
   let duration = 0;
   let plan = null;
+  let aTrack = store.get('lang.audio', null); // langue préférée (ex. « fre »)
+  let aIdx = 0;
+  let sIdx = -1;
   const now = () => offset + (v.currentTime || 0);
+  const drawLang = () => {
+    if (!plan || (plan.audios.length <= 1 && !plan.subs.length)) { bLang.hidden = true; return; }
+    bLang.hidden = false;
+    const row = (label, on, fn) => h('button', { class: 'crow' + (on ? ' on' : ''), onclick: () => { langMenu.hidden = true; fn(); } }, (on ? '✓ ' : '') + label);
+    langMenu.replaceChildren(
+      plan.audios.length > 1 ? h('div', { class: 'chead' }, 'Langue (son)') : null,
+      ...(plan.audios.length > 1 ? plan.audios.map((t, k) => row(trackName(t, k, 'a'), k === aIdx, () => { aIdx = k; store.set('lang.audio', t.lang || null); startVod(now()); drawLang(); })) : []),
+      plan.subs.length ? h('div', { class: 'chead' }, 'Sous-titres') : null,
+      ...(plan.subs.length ? [row('Aucun', sIdx < 0, () => { sIdx = -1; startVod(now()); drawLang(); }),
+        ...plan.subs.map((t, k) => row(trackName(t, k, 's'), k === sIdx, () => { sIdx = k; startVod(now()); drawLang(); }))] : []),
+      plan.subs.length ? h('div', { class: 'muted small', style: { padding: '6px 10px 2px', maxWidth: '300px' } }, 'Les sous-titres demandent plus de travail à l’ordinateur : la reprise peut prendre quelques secondes.') : null);
+  };
+  bLang.onclick = () => { langMenu.hidden = !langMenu.hidden; };
   const showError = (u, ttl) => {
     msg.hidden = false;
     msg.replaceChildren(h('div', {}, live ? 'Cette chaîne ne joue pas en ce moment.' : 'Impossible de lire ce contenu.'),
@@ -358,10 +379,13 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   const startVod = at => {
     if (stop) stop();
     msg.hidden = true;
+    if (sIdx >= 0 || aIdx > 0) plan.mode = 'proxy';
     if (plan.mode === 'proxy') {
       offset = Math.max(0, Math.floor(at || 0));
-      const u = media('play', { u: url, t: offset, v: plan.x264 ? 'x264' : 'copy' });
-      stop = bindVideo(v, u, false, () => showError(u, title));
+      const q = { u: url, t: offset, v: plan.x264 ? 'x264' : 'copy', a: aIdx };
+      if (sIdx >= 0) Object.assign(q, { s: sIdx, sc: plan.subs[sIdx]?.codec || '' });
+      const u = media('play.ts', q);
+      stop = bindVideo(v, u, true, () => showError(u, title));
     } else {
       offset = 0;
       stop = bindVideo(v, url, false, () => showError(url, title));
@@ -381,6 +405,11 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     planVod(url).then(p => {
       plan = p;
       duration = p.duration || 0;
+      // langue préférée : la même que la dernière fois, sinon le français s'il existe
+      const pref = aTrack || 'fre';
+      const k = p.audios.findIndex(t => t.lang === pref || (pref === 'fre' && t.lang === 'fra'));
+      if (k > 0) aIdx = k;
+      drawLang();
       let start = 0;
       if (resumeKey) {
         const pos = store.get('pos.' + resumeKey, 0);
@@ -424,6 +453,7 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     if (e.key === 'Escape') { e.preventDefault(); closePlayer(); }
     else if (e.key === 'f' || e.key === 'F' || e.key === 'F11') { e.preventDefault(); KTV.setFullscreen(); }
     else if (e.key === 'm' || e.key === 'M') bMute.onclick();
+    else if ((e.key === 'l' || e.key === 'L') && !bLang.hidden) bLang.onclick();
     else if (live && channels && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown')) {
       e.preventDefault();
       i = (i + (e.key === 'ArrowUp' || e.key === 'PageUp' ? -1 : 1) + channels.length) % channels.length;
