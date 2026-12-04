@@ -107,3 +107,12 @@ input:focus,select:focus{border-color:var(--acc)}
 .banner p{margin:0;flex:1}
 #toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);background:#1b2336;border:1px solid var(--line);padding:12px 20px;border-radius:14px;z-index:100;box-shadow:0 10px 30px rgba(0,0,0,.5)}
 ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:10px}::-webkit-scrollbar-track{background:transparent}
+
+.player .cbar{position:absolute;left:24px;right:24px;bottom:22px;display:flex;align-items:center;gap:12px;background:rgba(10,14,26,.85);border-radius:16px;padding:12px 16px;transition:opacity .3s}
+.player.idle .cbar{opacity:0}
+.player .live{bottom:96px}
+.cbtn{border:0;background:rgba(255,255,255,.1);color:#fff;border-radius:10px;padding:8px 12px;font-weight:800;cursor:pointer;min-width:46px}
+.cbtn:hover{background:rgba(255,255,255,.22)}
+.ctime{font-variant-numeric:tabular-nums;color:#d3d8e6;font-size:14px;min-width:52px;text-align:center}
+.cseek{flex:1;accent-color:var(--acc);padding:0;border:0;background:none}
+.cvol{width:110px;accent-color:var(--acc);padding:0;border:0;background:none}

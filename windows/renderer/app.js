@@ -275,67 +275,174 @@ function bindVideo(video, url, live, onFail) {
   };
 }
 
-/** Lecteur plein écran. Direct : ↑ ↓ pour changer de chaîne. Échap pour revenir. */
+const fmtTime = t => {
+  t = Math.max(0, Math.floor(t || 0));
+  const h2 = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  return (h2 ? h2 + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
+};
+const media = (path, q) => {
+  const port = KTV.mediaPort ? KTV.mediaPort() : 0;
+  return port ? `http://127.0.0.1:${port}/${path}?${new URLSearchParams(q)}` : null;
+};
+/** Comment lire un film : directement, ou par ffmpeg (son Dolby, .mkv, .avi…). */
+async function planVod(url) {
+  const probeUrl = media('probe', { u: url });
+  if (!probeUrl) return { mode: 'direct' };
+  let info = null;
+  try { info = await (await fetch(probeUrl)).json(); } catch {}
+  if (!info || !info.ok) return { mode: 'direct' };
+  const v = (info.video || '').toLowerCase(), au = (info.audio || '').toLowerCase(), f = (info.format || '').toLowerCase();
+  const goodV = ['h264', 'hevc'].includes(v);
+  const goodA = !au || ['aac', 'mp3', 'opus', 'vorbis'].includes(au);
+  if (goodV && goodA && /mp4|mov/.test(f) && v === 'h264') return { mode: 'direct', duration: info.duration };
+  return { mode: 'proxy', duration: info.duration, x264: !goodV };
+}
+
+/** Lecteur plein écran. Direct : ↑ ↓ pour changer de chaîne. Films : barre de contrôle. Échap pour revenir. */
 function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   closePlayer();
   let i = index || 0;
-  const v = h('video', { autoplay: true, controls: !live });
+  const v = h('video', { autoplay: true });
+  v.volume = store.get('vol', 1);
+  v.muted = store.get('muted', false);
   const titleEl = h('h3', {}, title);
   const msg = h('div', { class: 'msg', hidden: true });
   const liveBox = live ? h('div', { class: 'live' }) : null;
+
+  // --- barre de contrôle ---
+  const bPlay = h('button', { class: 'cbtn', title: 'Lecture / pause (Espace)' }, '❚❚');
+  const bBack = h('button', { class: 'cbtn', title: 'Reculer de 10 s (←)' }, '↺ 10');
+  const bFwd = h('button', { class: 'cbtn', title: 'Avancer de 30 s (→)' }, '30 ↻');
+  const tNow = h('span', { class: 'ctime' }, '0:00');
+  const tDur = h('span', { class: 'ctime' }, '');
+  const seek = h('input', { type: 'range', min: 0, max: 1000, value: 0, class: 'cseek' });
+  const bMute = h('button', { class: 'cbtn', title: 'Son (M)' }, '🔊');
+  const vol = h('input', { type: 'range', min: 0, max: 100, value: Math.round(v.volume * 100), class: 'cvol' });
+  const bFull = h('button', { class: 'cbtn', title: 'Plein écran (F)', onclick: () => KTV.setFullscreen() }, '⛶');
+  const bar = h('div', { class: 'cbar' }, live ? null : [bPlay, bBack, bFwd, tNow, seek, tDur], live ? h('div', { style: { flex: 1 } }) : null, bMute, vol, bFull);
+
   const root = h('div', { class: 'player' }, v,
-    h('div', { class: 'hud' }, h('button', { class: 'btn', onclick: closePlayer }, '← Retour'), titleEl,
-      h('button', { class: 'btn', onclick: () => KTV.setFullscreen() }, '⛶ Plein écran')),
-    liveBox, msg);
+    h('div', { class: 'hud' }, h('button', { class: 'btn', onclick: closePlayer }, '← Retour'), titleEl),
+    liveBox, bar, msg);
   document.body.append(root);
+
+  // --- son ---
+  const drawMute = () => (bMute.textContent = v.muted || v.volume === 0 ? '🔇' : '🔊');
+  bMute.onclick = () => { v.muted = !v.muted; store.set('muted', v.muted); drawMute(); };
+  vol.oninput = () => { v.volume = vol.value / 100; v.muted = false; store.set('vol', v.volume); store.set('muted', false); drawMute(); };
+  drawMute();
+
+  // --- lecture ---
   let stop = null;
-  const play = (u, ttl) => {
+  let offset = 0; // films lus par ffmpeg : position de départ du flux
+  let duration = 0;
+  let plan = null;
+  const now = () => offset + (v.currentTime || 0);
+  const showError = (u, ttl) => {
+    msg.hidden = false;
+    msg.replaceChildren(h('div', {}, live ? 'Cette chaîne ne joue pas en ce moment.' : 'Impossible de lire ce contenu.'),
+      h('div', { class: 'muted small' }, live ? 'Essaie une autre chaîne. Si aucune ne fonctionne, vérifie ton abonnement.' : 'Le fichier est peut-être introuvable sur le serveur. Réessaie dans un moment.'),
+      h('button', { class: 'btn primary', onclick: () => (live ? playLive(u, ttl) : startVod(now())) }, '↻ Réessayer'));
+  };
+  const playLive = (u, ttl) => {
     if (stop) stop();
     msg.hidden = true;
     titleEl.textContent = ttl;
-    stop = bindVideo(v, u, live, () => {
-      msg.hidden = false;
-      msg.replaceChildren(h('div', {}, live ? 'Cette chaîne ne joue pas en ce moment.' : 'Impossible de lire ce contenu.'),
-        h('div', { class: 'muted small' }, live ? 'Essaie une autre chaîne. Si aucune ne fonctionne, vérifie ton abonnement.' : 'Le format de ce fichier n’est peut-être pas pris en charge sur ordinateur.'),
-        h('button', { class: 'btn primary', onclick: () => play(u, ttl) }, '↻ Réessayer'));
-    });
-    if (live && liveBox && channels) {
+    stop = bindVideo(v, u, true, () => showError(u, ttl));
+    if (liveBox && channels) {
       const c = channels[i];
       liveBox.replaceChildren(h('div', { style: { fontWeight: 700 } }, `${c.num}  ${c.name}`), h('div', { class: 'muted small' }, '↑ ↓ changer de chaîne · Échap revenir'));
       shortEpg(src, c).then(e => { if (e[0] && channels[i] === c) liveBox.append(h('div', { style: { marginTop: '6px' } }, `${hhmm(e[0].start)} – ${hhmm(e[0].end)}  ${e[0].title}`)); });
     }
   };
-  play(url, title);
-  if (resumeKey) {
-    const pos = store.get('pos.' + resumeKey, 0);
-    if (pos > 30) v.addEventListener('loadedmetadata', () => { if (v.duration && pos < v.duration - 60) v.currentTime = pos; }, { once: true });
-    const saver = setInterval(() => { if (v.currentTime > 0) store.set('pos.' + resumeKey, Math.floor(v.currentTime)); }, 5000);
-    v.addEventListener('ended', () => store.del('pos.' + resumeKey));
-    const prevStop = () => clearInterval(saver);
-    root._extra = prevStop;
+  const startVod = at => {
+    if (stop) stop();
+    msg.hidden = true;
+    if (plan.mode === 'proxy') {
+      offset = Math.max(0, Math.floor(at || 0));
+      const u = media('play', { u: url, t: offset, v: plan.x264 ? 'x264' : 'copy' });
+      stop = bindVideo(v, u, false, () => showError(u, title));
+    } else {
+      offset = 0;
+      stop = bindVideo(v, url, false, () => showError(url, title));
+      if (at > 0) v.addEventListener('loadedmetadata', () => { v.currentTime = at; }, { once: true });
+    }
+  };
+  const seekTo = t => {
+    const d = duration || v.duration || 0;
+    t = Math.max(0, d ? Math.min(t, d - 2) : t);
+    if (plan && plan.mode === 'proxy') startVod(t);
+    else v.currentTime = t;
+  };
+  if (live) playLive(url, title);
+  else {
+    msg.hidden = false;
+    msg.replaceChildren(h('div', { class: 'spin' }), h('div', { class: 'muted small' }, 'Préparation du film…'));
+    planVod(url).then(p => {
+      plan = p;
+      duration = p.duration || 0;
+      let start = 0;
+      if (resumeKey) {
+        const pos = store.get('pos.' + resumeKey, 0);
+        if (pos > 30 && (!duration || pos < duration - 60)) start = pos;
+      }
+      startVod(start);
+    });
   }
+
+  // --- mise à jour de la barre ---
+  let dragging = false;
+  seek.addEventListener('input', () => { dragging = true; const d = duration || v.duration || 0; tNow.textContent = fmtTime((seek.value / 1000) * d); });
+  seek.addEventListener('change', () => { dragging = false; const d = duration || v.duration || 0; if (d) seekTo((seek.value / 1000) * d); });
+  bPlay.onclick = () => (v.paused ? v.play() : v.pause());
+  bBack.onclick = () => seekTo(now() - 10);
+  bFwd.onclick = () => seekTo(now() + 30);
+  v.addEventListener('play', () => (bPlay.textContent = '❚❚'));
+  v.addEventListener('pause', () => (bPlay.textContent = '▶'));
+  v.addEventListener('playing', () => (msg.hidden = true));
+  v.addEventListener('click', () => { if (!live) v.paused ? v.play() : v.pause(); });
+  const tick = setInterval(() => {
+    if (live) return;
+    const d = duration || (isFinite(v.duration) ? v.duration : 0);
+    tDur.textContent = d ? fmtTime(d) : '';
+    if (!dragging) {
+      tNow.textContent = fmtTime(now());
+      seek.value = d ? Math.round((now() / d) * 1000) : 0;
+    }
+    if (resumeKey && now() > 0) store.set('pos.' + resumeKey, Math.floor(now()));
+  }, 500);
+  if (resumeKey) v.addEventListener('ended', () => store.del('pos.' + resumeKey));
+
+  // --- souris et clavier ---
   let idle = null;
-  const wake = () => { root.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => root.classList.add('idle'), 3000); };
+  const wake = () => { root.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => { if (!dragging) root.classList.add('idle'); }, 3000); };
   root.addEventListener('mousemove', wake);
   wake();
   const onKey = e => {
+    if (e.target && e.target.tagName === 'INPUT' && e.key !== 'Escape' && e.key !== ' ') return;
+    wake();
     if (e.key === 'Escape') { e.preventDefault(); closePlayer(); }
     else if (e.key === 'f' || e.key === 'F' || e.key === 'F11') { e.preventDefault(); KTV.setFullscreen(); }
+    else if (e.key === 'm' || e.key === 'M') bMute.onclick();
     else if (live && channels && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown')) {
       e.preventDefault();
       i = (i + (e.key === 'ArrowUp' || e.key === 'PageUp' ? -1 : 1) + channels.length) % channels.length;
-      play(channels[i].url, channels[i].name);
-      wake();
+      playLive(channels[i].url, channels[i].name);
     } else if (!live && e.key === ' ') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
-    else if (!live && e.key === 'ArrowRight') v.currentTime += 10;
-    else if (!live && e.key === 'ArrowLeft') v.currentTime -= 10;
+    else if (!live && e.key === 'ArrowRight') { e.preventDefault(); seekTo(now() + 30); }
+    else if (!live && e.key === 'ArrowLeft') { e.preventDefault(); seekTo(now() - 10); }
+    else if (!live && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault();
+      v.volume = Math.max(0, Math.min(1, v.volume + (e.key === 'ArrowUp' ? 0.1 : -0.1)));
+      v.muted = false; vol.value = Math.round(v.volume * 100); store.set('vol', v.volume); drawMute();
+    }
   };
   window.addEventListener('keydown', onKey, true);
   v.addEventListener('dblclick', () => KTV.setFullscreen());
   playerCleanup = () => {
     window.removeEventListener('keydown', onKey, true);
+    clearInterval(tick);
     if (stop) stop();
-    if (root._extra) root._extra();
     clearTimeout(idle);
     KTV.setFullscreen(false);
     root.remove();
@@ -455,7 +562,7 @@ function screenSettings() {
         h('p', { class: 'muted small' }, lic.expires ? 'Valide jusqu’au ' + lic.expires.split('-').reverse().join('/') : 'Licence à vie'), recheck),
       lic.account ? h('div', { class: 'card' }, h('h3', {}, 'Mon compte en ligne'), h('p', { class: 'muted small' }, 'Gère tes appareils et tes listes de ton téléphone.'),
         h('p', {}, 'Code d’accès : ', h('b', {}, lic.account)), h('a', { href: `${ACCOUNT_URL}?code=${encodeURIComponent(lic.code)}&k=${encodeURIComponent(lic.account)}`, target: '_blank', class: 'btn' }, 'Ouvrir Mon compte')) : null,
-      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (films et séries)<br>← → : reculer / avancer de 10 s' })),
+      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (films et séries)<br>← → : reculer 10 s / avancer 30 s<br>M : couper le son' })),
       h('div', { class: 'card' }, h('h3', {}, 'À propos'), h('p', { class: 'muted small' }, `Ktv pour Windows · version ${KTV.version}`),
         h('button', { class: 'btn', style: { marginBottom: '10px' }, onclick: () => { updateAsked = true; if (updateState.state === 'ready') KTV.installUpdate(); else { toast('Recherche d’une mise à jour…'); KTV.checkUpdate(); } } }, 'Rechercher une mise à jour'),
         h('p', { class: 'muted small' }, 'Les mises à jour se font toutes seules : Ktv te propose de redémarrer quand une nouvelle version est prête.'), h('p', { class: 'muted small' }, 'Ktv est un lecteur : aucun contenu n’est fourni.'),

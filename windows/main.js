@@ -3,7 +3,11 @@ const { app, BrowserWindow, ipcMain, session, shell, Menu } = require('electron'
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const http = require('http');
+const { spawn } = require('child_process');
 let autoUpdater = null;
+let ffmpegPath = null;
+try { ffmpegPath = require('ffmpeg-static'); if (ffmpegPath) ffmpegPath = ffmpegPath.replace('app.asar', 'app.asar.unpacked'); } catch (e) {}
 try { ({ autoUpdater } = require('electron-updater')); } catch (e) {}
 
 // Identité unique pour les serveurs IPTV : la même pour la liste et la vidéo,
@@ -94,9 +98,68 @@ app.whenReady().then(() => {
   ipcMain.on('ktv:fullscreen', (e, on) => {
     if (win) win.setFullScreen(typeof on === 'boolean' ? on : !win.isFullScreen());
   });
+  startMediaServer().then(port => (mediaPort = port)).catch(() => {});
+  ipcMain.on('ktv:mediaPort', e => { e.returnValue = mediaPort; });
   createWindow();
   setupUpdates();
 });
+
+// ---------- Conversion du son (ffmpeg) ----------
+// Beaucoup de films ont un son Dolby (AC3, E-AC3, DTS) que le lecteur de Windows intégré
+// à Ktv ne sait pas lire : on passe par ffmpeg, qui garde l'image telle quelle et convertit
+// le son en AAC. Petit serveur sur l'ordinateur seulement (127.0.0.1).
+let mediaPort = 0;
+function probe(url) {
+  return new Promise(resolve => {
+    if (!ffmpegPath) return resolve({ ok: false });
+    const p = spawn(ffmpegPath, ['-hide_banner', '-user_agent', IPTV_UA, '-i', url], { windowsHide: true });
+    let err = '';
+    p.stderr.on('data', d => { err += d; if (err.length > 200000) p.kill(); });
+    const t = setTimeout(() => p.kill(), 20000);
+    p.on('close', () => {
+      clearTimeout(t);
+      const v = (err.match(/Stream #[^\n]*Video: (\w+)/) || [])[1] || '';
+      const a = (err.match(/Stream #[^\n]*Audio: (\w+)/) || [])[1] || '';
+      const d = err.match(/Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/);
+      const dur = d ? Number(d[1]) * 3600 + Number(d[2]) * 60 + Number(d[3]) : 0;
+      const fmt = (err.match(/Input #0, ([\w,]+)/) || [])[1] || '';
+      resolve({ ok: !!(v || a), video: v, audio: a, duration: dur, format: fmt });
+    });
+  });
+}
+function startMediaServer() {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer(async (req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const src = u.searchParams.get('u') || '';
+      if (!/^https?:\/\//i.test(src)) { res.writeHead(400); return res.end(); }
+      if (u.pathname === '/probe') {
+        const info = await probe(src);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        return res.end(JSON.stringify(info));
+      }
+      if (u.pathname !== '/play' || !ffmpegPath) { res.writeHead(404); return res.end(); }
+      const t = Math.max(0, Number(u.searchParams.get('t')) || 0);
+      const copyVideo = u.searchParams.get('v') !== 'x264';
+      const args = ['-hide_banner', '-loglevel', 'error', '-user_agent', IPTV_UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'];
+      if (t > 0) args.push('-ss', String(t));
+      args.push('-i', src, '-map', '0:v:0?', '-map', '0:a:0?', '-sn', '-dn');
+      if (copyVideo) args.push('-c:v', 'copy');
+      else args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+      args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', 'pipe:1');
+      const p = spawn(ffmpegPath, args, { windowsHide: true });
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+      p.stdout.pipe(res);
+      p.stderr.resume();
+      const stop = () => { try { p.kill('SIGKILL'); } catch (e) {} };
+      req.on('close', stop);
+      res.on('close', stop);
+      p.on('close', () => { try { res.end(); } catch (e) {} });
+    });
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolve(srv.address().port));
+  });
+}
 
 // ---------- Mises à jour automatiques ----------
 // Ktv vérifie au démarrage puis toutes les 4 heures. La nouvelle version se télécharge

@@ -9,4 +9,5 @@ contextBridge.exposeInMainWorld('ktv', {
   onUpdate: cb => ipcRenderer.on('update', (_e, u) => cb(u)),
   checkUpdate: () => ipcRenderer.send('ktv:checkUpdate'),
   installUpdate: () => ipcRenderer.send('ktv:installUpdate'),
+  mediaPort: () => ipcRenderer.sendSync('ktv:mediaPort'),
 });
