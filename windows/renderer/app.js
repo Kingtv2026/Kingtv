@@ -36,6 +36,11 @@ function b64(s) { try { return decodeURIComponent(escape(atob(s || ''))); } catc
 function hhmm(d) { return d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }); }
 const spinner = () => h('div', { class: 'spin' });
 
+// ---------- Dernier plantage ----------
+window.addEventListener('error', e => { if (e && e.message && KTV.noteCrash) KTV.noteCrash(`${e.message} (${String(e.filename || '').split('/').pop()}:${e.lineno || 0})`); });
+function lastCrash() { try { return KTV.lastCrash ? KTV.lastCrash() : null; } catch { return null; } }
+function lastCrashText() { const c = lastCrash(); return c ? `${c.when} · v${c.version} · ${c.what}`.slice(0, 500) : null; }
+
 // ---------- Licence (panneau Ktv) ----------
 class LicenseError extends Error {}
 async function checkLicense(code) {
@@ -50,7 +55,7 @@ async function checkLicense(code) {
         code: clean,
         device_id: KTV.deviceId,
         device_label: 'Ordinateur Windows',
-        diag: { app_version: 'win-' + KTV.version, model: 'PC Windows', os: KTV.os || navigator.platform, net_ms: null, last_error: null },
+        diag: { app_version: 'win-' + KTV.version, model: 'PC Windows', os: KTV.os || navigator.platform, net_ms: null, last_error: lastCrashText() },
       }),
     });
   } catch {
@@ -156,6 +161,7 @@ async function loadVod(src, kind) {
       cover: (isS ? x.cover : x.stream_icon) || '',
       cat: String(x.category_id),
       rating: x.rating || '',
+      added: Number(isS ? x.last_modified : x.added) || 0,
       url: isS ? null : `${base}/${x.stream_id}.${x.container_extension || 'mp4'}`,
     })),
   };
@@ -324,7 +330,10 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   const bFull = h('button', { class: 'cbtn', title: 'Plein écran (F)', onclick: () => KTV.setFullscreen() }, '⛶');
   const bLang = h('button', { class: 'cbtn', title: 'Langue et sous-titres (L)', hidden: true }, '🗣 Langue');
   const langMenu = h('div', { class: 'cmenu', hidden: true });
-  const bar = h('div', { class: 'cbar' }, live ? null : [bPlay, bBack, bFwd, tNow, seek, tDur], live ? h('div', { style: { flex: 1 } }) : null, bLang, bMute, vol, bFull);
+  const bLive = h('button', { class: 'cbtn clive', title: 'Revenir au direct (D)' }, '● DIRECT');
+  const tDelay = h('span', { class: 'ctime' }, '');
+  const bRec = h('button', { class: 'cbtn', title: 'Enregistrer (R)' }, '⏺ Enregistrer');
+  const bar = h('div', { class: 'cbar' }, live ? [bPlay, bBack, bFwd, bLive, tDelay, h('div', { style: { flex: 1 } }), bRec] : [bPlay, bBack, bFwd, tNow, seek, tDur], bLang, bMute, vol, bFull);
 
   const root = h('div', { class: 'player' }, v,
     h('div', { class: 'hud' }, h('button', { class: 'btn', onclick: closePlayer }, '← Retour'), titleEl),
@@ -363,13 +372,124 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     msg.hidden = false;
     msg.replaceChildren(h('div', {}, live ? 'Cette chaîne ne joue pas en ce moment.' : 'Impossible de lire ce contenu.'),
       h('div', { class: 'muted small' }, live ? 'Essaie une autre chaîne. Si aucune ne fonctionne, vérifie ton abonnement.' : 'Le fichier est peut-être introuvable sur le serveur. Réessaie dans un moment.'),
-      h('button', { class: 'btn primary', onclick: () => (live ? playLive(u, ttl) : startVod(now())) }, '↻ Réessayer'));
+      h('button', { class: 'btn primary', onclick: () => (live ? (tap ? playShift(bufPos()) : playLive(u, ttl)) : startVod(now())) }, '↻ Réessayer'));
   };
+  // --- direct : pause, différé et enregistrement (une seule connexion au fournisseur) ---
+  let curUrl = url;
+  let tap = null; // { id, t0, rec, recAt }
+  let frozen = false; // direct sur pause
+  let pausedPos = 0;
+  let shiftAt = 0;
+  const tapDur = () => (tap ? (Date.now() - tap.t0) / 1000 : 0);
+  const bufPos = () => (frozen ? pausedPos : shiftAt + (v.currentTime || 0));
+  const tapCall = async (path, q) => {
+    const u = media(path, q);
+    if (!u) throw new Error('Fonction non disponible.');
+    const r = await (await fetch(u)).json();
+    if (!r.ok) throw new Error(r.error || 'Erreur');
+    return r;
+  };
+  const freezeFrame = () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth || 1280; c.height = v.videoHeight || 720;
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      v.poster = c.toDataURL('image/jpeg', 0.85);
+    } catch {}
+  };
+  const startTap = async rec => {
+    const r = await tapCall('tap/start', { u: curUrl, name: titleEl.textContent, rec: rec ? 1 : 0 });
+    tap = { id: r.id, t0: Date.now(), rec: !!rec, recAt: rec ? Date.now() : 0 };
+  };
+  const dropTap = (keepRec = false) => {
+    if (!tap) return;
+    const t = tap;
+    tap = null;
+    tapCall('tap/set', { id: t.id, view: 0, rec: keepRec && t.rec ? 1 : 0 }).then(r => { if (r.saved) toast('Enregistrement gardé dans « Enregistrements » ✓'); }).catch(() => {});
+    if (keepRec && t.rec) addBgRec({ id: t.id, name: titleEl.textContent, recAt: t.recAt });
+  };
+  const playShift = at => {
+    if (stop) stop();
+    frozen = false;
+    msg.hidden = true;
+    shiftAt = Math.max(0, at);
+    const u = media('shift.ts', { id: tap.id, at: shiftAt.toFixed(1) });
+    stop = bindVideo(v, u, true, () => showError(curUrl, titleEl.textContent));
+    v.play().catch(() => {});
+  };
+  const livePause = async () => {
+    if (frozen) return;
+    const pos = tap ? bufPos() : 0;
+    freezeFrame();
+    v.pause();
+    if (stop) { stop(); stop = null; }
+    frozen = true;
+    pausedPos = pos;
+    drawLive();
+    if (!tap) {
+      try { await startTap(false); pausedPos = 0; }
+      catch (e) { toast('Pause impossible : ' + e.message); frozen = false; playLive(curUrl, titleEl.textContent); }
+    }
+    drawLive();
+  };
+  const liveResume = () => { if (frozen && tap) playShift(pausedPos); drawLive(); };
+  const goLive = () => {
+    if (!tap) { if (frozen) { frozen = false; playLive(curUrl, titleEl.textContent); } return; }
+    if (tap.rec) playShift(Math.max(0, tapDur() - 3)); // l'enregistrement continue : on relit la fin de la mémoire
+    else { dropTap(); frozen = false; playLive(curUrl, titleEl.textContent); }
+    drawLive();
+  };
+  const liveJump = d => {
+    if (!tap) return;
+    const p = Math.max(0, bufPos() + d);
+    if (p >= tapDur() - 4) return goLive();
+    if (frozen) { pausedPos = p; drawLive(); } else playShift(p);
+  };
+  const recToggle = async () => {
+    if (tap && tap.rec) {
+      try { const r = await tapCall('tap/set', { id: tap.id, rec: 0 }); tap.rec = false; if (r.saved) toast('Enregistrement arrêté. Il est dans « 📼 Enregistrements ».', 5000); } catch (e) { toast(e.message); }
+      return drawLive();
+    }
+    try {
+      if (tap) { await tapCall('tap/set', { id: tap.id, rec: 1, name: titleEl.textContent }); tap.rec = true; tap.recAt = Date.now(); }
+      else {
+        // on lisait le fournisseur directement : on passe par la mémoire pour garder une seule connexion
+        if (stop) { stop(); stop = null; }
+        await startTap(true);
+        if (!frozen) playShift(0);
+      }
+      toast('⏺ Enregistrement commencé');
+    } catch (e) { toast('Enregistrement impossible : ' + e.message); if (!tap && !frozen) playLive(curUrl, titleEl.textContent); }
+    drawLive();
+  };
+  const drawLive = () => {
+    if (!live) return;
+    const delay = tap ? Math.max(0, tapDur() - bufPos()) : 0;
+    const shifted = frozen || delay > 6;
+    bPlay.textContent = frozen ? '▶' : '❚❚';
+    bBack.hidden = !tap;
+    bFwd.hidden = !tap || !shifted;
+    bLive.classList.toggle('on', !shifted);
+    bLive.textContent = shifted ? '⏭ Revenir au direct' : '● DIRECT';
+    tDelay.textContent = shifted ? (frozen ? '⏸ En pause · ' : 'En différé · ') + '−' + fmtTime(delay) : '';
+    bRec.classList.toggle('rec', !!tap?.rec);
+    bRec.textContent = tap?.rec ? '⏹ Arrêter · ' + fmtTime((Date.now() - tap.recAt) / 1000) : '⏺ Enregistrer';
+  };
+  if (live) {
+    bPlay.onclick = () => (frozen ? liveResume() : livePause());
+    bBack.onclick = () => liveJump(-10);
+    bFwd.onclick = () => liveJump(30);
+    bLive.onclick = goLive;
+    bRec.onclick = recToggle;
+  }
   const playLive = (u, ttl) => {
     if (stop) stop();
     msg.hidden = true;
     titleEl.textContent = ttl;
+    curUrl = u;
+    v.removeAttribute('poster');
     stop = bindVideo(v, u, true, () => showError(u, ttl));
+    drawLive();
     if (liveBox && channels) {
       const c = channels[i];
       liveBox.replaceChildren(h('div', { style: { fontWeight: 700 } }, `${c.num}  ${c.name}`), h('div', { class: 'muted small' }, '↑ ↓ changer de chaîne · Échap revenir'));
@@ -423,15 +543,17 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
   let dragging = false;
   seek.addEventListener('input', () => { dragging = true; const d = duration || v.duration || 0; tNow.textContent = fmtTime((seek.value / 1000) * d); });
   seek.addEventListener('change', () => { dragging = false; const d = duration || v.duration || 0; if (d) seekTo((seek.value / 1000) * d); });
-  bPlay.onclick = () => (v.paused ? v.play() : v.pause());
-  bBack.onclick = () => seekTo(now() - 10);
-  bFwd.onclick = () => seekTo(now() + 30);
-  v.addEventListener('play', () => (bPlay.textContent = '❚❚'));
-  v.addEventListener('pause', () => (bPlay.textContent = '▶'));
+  if (!live) {
+    bPlay.onclick = () => (v.paused ? v.play() : v.pause());
+    bBack.onclick = () => seekTo(now() - 10);
+    bFwd.onclick = () => seekTo(now() + 30);
+    v.addEventListener('play', () => (bPlay.textContent = '❚❚'));
+    v.addEventListener('pause', () => (bPlay.textContent = '▶'));
+  }
   v.addEventListener('playing', () => (msg.hidden = true));
-  v.addEventListener('click', () => { if (!live) v.paused ? v.play() : v.pause(); });
+  v.addEventListener('click', () => { if (!live) v.paused ? v.play() : v.pause(); else bPlay.onclick(); });
   const tick = setInterval(() => {
-    if (live) return;
+    if (live) return drawLive();
     const d = duration || (isFinite(v.duration) ? v.duration : 0);
     tDur.textContent = d ? fmtTime(d) : '';
     if (!dragging) {
@@ -454,8 +576,16 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     else if (e.key === 'f' || e.key === 'F' || e.key === 'F11') { e.preventDefault(); KTV.setFullscreen(); }
     else if (e.key === 'm' || e.key === 'M') bMute.onclick();
     else if ((e.key === 'l' || e.key === 'L') && !bLang.hidden) bLang.onclick();
+    else if (live && e.key === ' ') { e.preventDefault(); bPlay.onclick(); }
+    else if (live && (e.key === 'r' || e.key === 'R')) recToggle();
+    else if (live && (e.key === 'd' || e.key === 'D')) goLive();
+    else if (live && tap && e.key === 'ArrowLeft') { e.preventDefault(); liveJump(-10); }
+    else if (live && tap && e.key === 'ArrowRight') { e.preventDefault(); liveJump(30); }
     else if (live && channels && (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown')) {
       e.preventDefault();
+      if (tap?.rec && !confirm('Un enregistrement est en cours sur cette chaîne. L’arrêter pour changer de chaîne ?')) return;
+      dropTap();
+      frozen = false;
       i = (i + (e.key === 'ArrowUp' || e.key === 'PageUp' ? -1 : 1) + channels.length) % channels.length;
       playLive(channels[i].url, channels[i].name);
     } else if (!live && e.key === ' ') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
@@ -473,12 +603,64 @@ function openPlayer({ title, url, live, channels, index, src, resumeKey }) {
     window.removeEventListener('keydown', onKey, true);
     clearInterval(tick);
     if (stop) stop();
+    if (tap) dropTap(tap.rec && confirm('Un enregistrement est en cours. Le continuer en arrière-plan ?\n\nOK = continuer · Annuler = l’arrêter et le garder'));
     clearTimeout(idle);
     KTV.setFullscreen(false);
     root.remove();
   };
 }
 function closePlayer() { if (playerCleanup) { const c = playerCleanup; playerCleanup = null; c(); } }
+
+// ---------- Enregistrements en arrière-plan ----------
+const bgRecs = [];
+let bgBox = null;
+function addBgRec(r) { bgRecs.push(r); drawBgRecs(); }
+function drawBgRecs() {
+  if (!bgBox) { bgBox = h('div', { class: 'bgrecs' }); document.body.append(bgBox); }
+  bgBox.hidden = !bgRecs.length;
+  bgBox.replaceChildren(...bgRecs.map(r => h('div', { class: 'bgrec' }, h('span', { class: 'dot' }), h('span', {}, `${r.name} · ${fmtTime((Date.now() - r.recAt) / 1000)}`),
+    h('button', { class: 'btn', onclick: async () => {
+      bgRecs.splice(bgRecs.indexOf(r), 1); drawBgRecs();
+      const u = media('tap/set', { id: r.id, rec: 0, view: 0 });
+      try { const x = await (await fetch(u)).json(); if (x.saved) toast('Enregistrement gardé dans « Enregistrements » ✓'); } catch {}
+    } }, '⏹ Arrêter'))));
+}
+setInterval(() => { if (bgRecs.length) drawBgRecs(); }, 1000);
+
+// ---------- Contrôle parental ----------
+const ADULT_RE = /(\b(adult|adulte|adultes|adults|xxx|porn|porno|érotique|erotique|erotic|hentai)\b)|18\s*\+|\+\s*18|for adults/i;
+const isAdult = name => !!name && ADULT_RE.test(name);
+let parentalOpen = false;
+const pinCode = () => { const p = store.get('pin', '0000'); return /^\d{4}$/.test(p) ? p : '0000'; };
+function askPin(text = 'Entre le code parental pour ouvrir cette section.') {
+  return new Promise(resolve => {
+    const inp = h('input', { type: 'password', inputmode: 'numeric', maxlength: 4, placeholder: '••••', style: { fontSize: '26px', letterSpacing: '10px', textAlign: 'center', maxWidth: '180px' } });
+    const err = h('div', { class: 'err small' });
+    let closeIt;
+    const ok = () => {
+      if (inp.value === pinCode()) { parentalOpen = true; closeIt(); resolve(true); }
+      else { err.textContent = 'Code incorrect.'; inp.value = ''; inp.focus(); }
+    };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
+    closeIt = sheet(h('div', { style: { flex: 1, textAlign: 'center' } }, h('h2', {}, '🔒 Contrôle parental'), h('p', { class: 'muted' }, text), inp, err,
+      h('div', { class: 'row', style: { justifyContent: 'center', marginTop: '14px' } }, h('button', { class: 'btn primary', onclick: ok }, 'Ouvrir')),
+      h('p', { class: 'muted small' }, 'Code par défaut : 0000. Tu peux le changer dans Paramètres.')), () => resolve(false));
+    setTimeout(() => inp.focus(), 50);
+  });
+}
+
+// ---------- Écran : enregistrements ----------
+async function tabRecs(main) {
+  main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, '📼 Enregistrements')), spinner());
+  const list = KTV.recs ? await KTV.recs() : [];
+  const size = b => (b > 1e9 ? (b / 1e9).toFixed(1) + ' Go' : Math.round(b / 1e6) + ' Mo');
+  const rows = list.map(r => h('div', { class: 'ep', onclick: () => (r.busy ? toast('Cet enregistrement est encore en cours.') : openPlayer({ title: r.name, url: r.file, live: false, resumeKey: 'r.' + r.name })) },
+    h('span', { class: 'en' }, r.busy ? '⏺' : '▶'), h('span', { style: { flex: 1 } }, r.name), h('span', { class: 'muted small' }, size(r.size)),
+    r.busy ? null : h('button', { class: 'btn danger', onclick: async e => { e.stopPropagation(); if (confirm(`Supprimer « ${r.name} » ?`)) { await KTV.delRec(r.file); tabRecs(main); } } }, 'Supprimer')));
+  main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, '📼 Enregistrements'), h('button', { class: 'btn', onclick: () => KTV.openRecs && KTV.openRecs() }, '📂 Ouvrir le dossier')),
+    h('div', { class: 'page' }, rows.length ? h('div', { style: { maxWidth: '820px' } }, rows)
+      : h('div', { class: 'empty' }, h('p', {}, 'Aucun enregistrement.'), h('p', { class: 'small' }, 'Pendant une chaîne en direct, clique sur « ⏺ Enregistrer » (ou touche R). Les fichiers vont dans Vidéos › Ktv.'))));
+}
 
 // ---------- Écran : activation ----------
 function screenActivation(error = '') {
@@ -592,11 +774,66 @@ function screenSettings() {
         h('p', { class: 'muted small' }, lic.expires ? 'Valide jusqu’au ' + lic.expires.split('-').reverse().join('/') : 'Licence à vie'), recheck),
       lic.account ? h('div', { class: 'card' }, h('h3', {}, 'Mon compte en ligne'), h('p', { class: 'muted small' }, 'Gère tes appareils et tes listes de ton téléphone.'),
         h('p', {}, 'Code d’accès : ', h('b', {}, lic.account)), h('a', { href: `${ACCOUNT_URL}?code=${encodeURIComponent(lic.code)}&k=${encodeURIComponent(lic.account)}`, target: '_blank', class: 'btn' }, 'Ouvrir Mon compte')) : null,
-      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (films et séries)<br>← → : reculer 10 s / avancer 30 s<br>M : couper le son' })),
+      serviceCard(),
+      parentalCard(),
+      crashCard(),
+      h('div', { class: 'card' }, h('h3', {}, 'Raccourcis'), h('p', { class: 'small muted', html: 'F ou F11 : plein écran<br>Échap : quitter la vidéo<br>↑ ↓ : chaîne précédente / suivante<br>Espace : pause (direct, films et séries)<br>← → : reculer 10 s / avancer 30 s<br>D : revenir au direct · R : enregistrer<br>L : langue et sous-titres · M : couper le son' })),
       h('div', { class: 'card' }, h('h3', {}, 'À propos'), h('p', { class: 'muted small' }, `Ktv pour Windows · version ${KTV.version}`),
         h('button', { class: 'btn', style: { marginBottom: '10px' }, onclick: () => { updateAsked = true; if (updateState.state === 'ready') KTV.installUpdate(); else { toast('Recherche d’une mise à jour…'); KTV.checkUpdate(); } } }, 'Rechercher une mise à jour'),
         h('p', { class: 'muted small' }, 'Les mises à jour se font toutes seules : Ktv te propose de redémarrer quand une nouvelle version est prête.'), h('p', { class: 'muted small' }, 'Ktv est un lecteur : aucun contenu n’est fourni.'),
         h('button', { class: 'btn danger', onclick: () => { if (confirm('Retirer la licence de cet ordinateur ?')) { store.del('license'); screenActivation(); } } }, 'Retirer la licence'))))));
+}
+
+function fmtDate(d) { return d.toLocaleDateString('fr-CA', { day: 'numeric', month: 'long', year: 'numeric' }); }
+function serviceCard() {
+  const body = h('div', {}, spinner());
+  const card = h('div', { class: 'card' }, h('h3', {}, 'Expiration du service'), body);
+  const list = sources().filter(s => s.type === 'xtream');
+  if (!list.length) { body.replaceChildren(h('p', { class: 'muted small' }, 'Aucune liste Xtream : la date d’expiration n’est pas disponible.')); return card; }
+  (async () => {
+    const rows = [];
+    for (const s of list) {
+      try {
+        const u = (await xLogin(s)).user_info || {};
+        const exp = Number(u.exp_date);
+        const left = exp ? Math.ceil((exp * 1000 - Date.now()) / 86400000) : null;
+        rows.push(h('div', { style: { marginBottom: '10px' } }, h('div', { style: { fontWeight: 700 } }, s.name),
+          h('div', { class: left !== null && left <= 7 ? 'err small' : 'small' }, exp ? `Expire le ${fmtDate(new Date(exp * 1000))}` + (left > 0 ? ` (dans ${left} jour${left > 1 ? 's' : ''})` : ' (expiré)') : 'Sans date d’expiration'),
+          h('div', { class: 'muted small' }, [u.max_connections ? `Connexions : ${u.active_cons || 0} / ${u.max_connections}` : '', u.status ? 'Statut : ' + (u.status === 'Active' ? 'actif' : u.status) : ''].filter(Boolean).join(' · '))));
+      } catch (e) { rows.push(h('div', { style: { marginBottom: '10px' } }, h('div', { style: { fontWeight: 700 } }, s.name), h('div', { class: 'err small' }, e.message))); }
+    }
+    body.replaceChildren(...rows);
+  })();
+  return card;
+}
+function parentalCard() {
+  const cur = h('input', { type: 'password', inputmode: 'numeric', maxlength: 4, placeholder: 'Code actuel' });
+  const nw = h('input', { type: 'password', inputmode: 'numeric', maxlength: 4, placeholder: 'Nouveau code (4 chiffres)' });
+  const nw2 = h('input', { type: 'password', inputmode: 'numeric', maxlength: 4, placeholder: 'Confirmer le nouveau code' });
+  const err = h('div', { class: 'err small' });
+  const save = () => {
+    err.textContent = '';
+    if (cur.value !== pinCode()) return (err.textContent = 'Le code actuel est incorrect.');
+    if (!/^\d{4}$/.test(nw.value)) return (err.textContent = 'Le nouveau code doit avoir 4 chiffres.');
+    if (nw.value !== nw2.value) return (err.textContent = 'Les deux nouveaux codes ne sont pas pareils.');
+    store.set('pin', nw.value);
+    parentalOpen = false;
+    cur.value = nw.value = nw2.value = '';
+    toast('Code parental changé ✓');
+  };
+  return h('div', { class: 'card' }, h('h3', {}, '🔒 Code parental'),
+    h('p', { class: 'muted small' }, 'Protège les sections pour adultes (films, séries et chaînes). Code par défaut : 0000.'),
+    h('div', { class: 'field' }, cur), h('div', { class: 'field' }, nw), h('div', { class: 'field' }, nw2), err,
+    h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: save }, 'Changer le code'),
+      parentalOpen ? h('button', { class: 'btn', onclick: () => { parentalOpen = false; toast('Sections pour adultes verrouillées 🔒'); screenSettings(); } }, 'Reverrouiller') : null));
+}
+function crashCard() {
+  const c = lastCrash();
+  return h('div', { class: 'card' }, h('h3', {}, 'Dernier plantage'),
+    c ? [h('p', { class: 'small' }, fmtDate(new Date(c.when)) + ' à ' + hhmm(new Date(c.when)) + ' · version ' + c.version),
+      h('p', { class: 'muted small', style: { wordBreak: 'break-word', maxHeight: '120px', overflow: 'auto' } }, c.what),
+      h('button', { class: 'btn', onclick: () => { KTV.clearCrash && KTV.clearCrash(); screenSettings(); } }, 'Effacer')]
+      : h('p', { class: 'muted small' }, 'Aucun plantage noté. 👍'));
 }
 
 // ---------- Écran principal d'une liste ----------
@@ -619,6 +856,7 @@ function renderMain() {
     src.type === 'xtream' ? nav('series', '🎞️', 'Séries') : null,
     nav('favs', '⭐', 'Favoris'),
     nav('search', '🔍', 'Recherche'),
+    nav('recs', '📼', 'Enregistrements'),
     h('div', { class: 'grow' }),
     others.length ? h('div', { class: 'lbl' }, 'Mes listes') : null,
     h('button', { class: 'nav on', style: { cursor: 'default' } }, h('span', { class: 'ic' }, '▶'), src.name),
@@ -633,6 +871,7 @@ function renderMain() {
   else if (current.tab === 'movies' || current.tab === 'series') tabVod(main, current.tab);
   else if (current.tab === 'favs') tabFavs(main);
   else if (current.tab === 'search') tabSearch(main);
+  else if (current.tab === 'recs') tabRecs(main);
 }
 function errorBox(e, retry) {
   return h('div', { class: 'empty' }, h('p', { class: 'err' }, e.message || String(e)), h('button', { class: 'btn', onclick: retry }, '↻ Réessayer'));
@@ -647,9 +886,11 @@ async function tabLive(main) {
   if (current?.src !== src || current.tab !== 'live') return;
   const counts = {};
   for (const c of data.channels) counts[c.cat] = (counts[c.cat] || 0) + 1;
+  const adultCats = new Set(data.categories.filter(c => isAdult(c.name)).map(c => c.id));
+  const visible = () => (parentalOpen ? data.channels : data.channels.filter(c => !adultCats.has(c.cat)));
   const catList = [{ id: '*', name: 'Toutes les chaînes' }, ...data.categories.filter(c => counts[c.id])];
   let cat = store.get('lastcat.' + src.id, '*');
-  if (!catList.some(c => c.id === cat)) cat = '*';
+  if (!catList.some(c => c.id === cat) || (adultCats.has(cat) && !parentalOpen)) cat = '*';
   const catsCol = h('div', { class: 'col cats' });
   const chansCol = h('div', { class: 'col chans' });
   const video = h('video', { autoplay: true, muted: false });
@@ -658,10 +899,12 @@ async function tabLive(main) {
   let shown = [];
   let sel = -1;
   let stopPrev = null;
-  const drawCats = () => catsCol.replaceChildren(...catList.map(c => h('div', { class: 'cat' + (c.id === cat ? ' on' : ''), onclick: () => { cat = c.id; store.set('lastcat.' + src.id, cat); drawCats(); drawChans(); } },
-    h('span', {}, c.name), h('span', { class: 'n' }, c.id === '*' ? data.channels.length : counts[c.id]))));
+  const drawCats = () => catsCol.replaceChildren(...catList.map(c => h('div', { class: 'cat' + (c.id === cat ? ' on' : ''), onclick: async () => {
+    if (adultCats.has(c.id) && !parentalOpen && !(await askPin())) return;
+    cat = c.id; store.set('lastcat.' + src.id, cat); drawCats(); drawChans();
+  } }, h('span', {}, (adultCats.has(c.id) && !parentalOpen ? '🔒 ' : '') + c.name), h('span', { class: 'n' }, c.id === '*' ? visible().length : counts[c.id]))));
   const drawChans = () => {
-    shown = cat === '*' ? data.channels : data.channels.filter(c => c.cat === cat);
+    shown = cat === '*' ? visible() : data.channels.filter(c => c.cat === cat);
     chansCol.replaceChildren(...shown.slice(0, 3000).map((c, i) => {
       const star = h('button', { class: 'star' + (isFav(src, 'live', c.id) ? ' on' : ''), title: 'Favori', onclick: e => { e.stopPropagation(); star.classList.toggle('on', toggleFav(src, 'live', c)); } }, '★');
       return h('div', { class: 'chan' + (i === sel ? ' on' : ''), onclick: () => preview(i), ondblclick: () => full(i) },
@@ -717,17 +960,24 @@ async function tabVod(main, kind) {
   if (current?.src !== src || current.tab !== kind) return;
   const counts = {};
   for (const it of data.items) counts[it.cat] = (counts[it.cat] || 0) + 1;
+  const adultCats = new Set(data.categories.filter(c => isAdult(c.name)).map(c => c.id));
   const catList = [{ id: '*', name: 'Tout' }, ...data.categories.filter(c => counts[c.id])];
-  let cat = store.get(`lastcat.${src.id}.${kind}`, catList[1]?.id || '*');
-  if (!catList.some(c => c.id === cat)) cat = '*';
+  let cat = store.get(`lastcat.${src.id}.${kind}`, catList.find(c => c.id !== '*' && !adultCats.has(c.id))?.id || '*');
+  if (!catList.some(c => c.id === cat) || (adultCats.has(cat) && !parentalOpen)) cat = '*';
+  let sort = store.get('sort.' + kind, 'default');
+  const sortSel = h('select', { class: 'sortsel', title: 'Trier' }, ...[['default', 'Trier : par défaut'], ['recent', 'Ajouts récents'], ['az', 'De A à Z'], ['za', 'De Z à A']].map(([k, l]) => h('option', { value: k, selected: k === sort }, l)));
+  sortSel.addEventListener('change', () => { sort = sortSel.value; store.set('sort.' + kind, sort); drawGrid(); });
   const catsCol = h('div', { class: 'col cats' });
   const grid = h('div', { class: 'col grid' });
   const filter = h('input', { placeholder: 'Filtrer…' });
-  const drawCats = () => catsCol.replaceChildren(...catList.map(c => h('div', { class: 'cat' + (c.id === cat ? ' on' : ''), onclick: () => { cat = c.id; store.set(`lastcat.${src.id}.${kind}`, cat); drawCats(); drawGrid(); } },
-    h('span', {}, c.name), h('span', { class: 'n' }, c.id === '*' ? data.items.length : counts[c.id]))));
+  const drawCats = () => catsCol.replaceChildren(...catList.map(c => h('div', { class: 'cat' + (c.id === cat ? ' on' : ''), onclick: async () => {
+    if (adultCats.has(c.id) && !parentalOpen && !(await askPin())) return;
+    cat = c.id; store.set(`lastcat.${src.id}.${kind}`, cat); drawCats(); drawGrid();
+  } }, h('span', {}, (adultCats.has(c.id) && !parentalOpen ? '🔒 ' : '') + c.name), h('span', { class: 'n' }, c.id === '*' ? data.items.length : counts[c.id]))));
   const drawGrid = () => {
     const q = filter.value.trim().toLowerCase();
-    const items = data.items.filter(it => (cat === '*' || it.cat === cat) && (!q || it.name.toLowerCase().includes(q)));
+    let items = data.items.filter(it => (cat === '*' ? parentalOpen || !adultCats.has(it.cat) : it.cat === cat) && (!q || it.name.toLowerCase().includes(q)));
+    items = sortItems(items, sort);
     grid.scrollTop = 0;
     if (!items.length) return grid.replaceChildren(h('div', { class: 'empty' }, 'Rien ici.'));
     // affichage par paquets de 120 : on ajoute la suite en descendant
@@ -750,7 +1000,18 @@ async function tabVod(main, kind) {
   filter.addEventListener('input', () => { clearTimeout(filter._t); filter._t = setTimeout(drawGrid, 250); });
   drawCats();
   drawGrid();
-  main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, title), filter), h('div', { class: 'body' }, catsCol, grid));
+  main.replaceChildren(h('div', { class: 'top' }, h('h2', {}, title), sortSel, filter), h('div', { class: 'body' }, catsCol, grid));
+}
+const collator = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
+const sortName = n => String(n || '').replace(/^\s*(\|[^|]*\||\[[^\]]*\]|[A-Z]{2,4}\s*[-:|]\s+)/, '').replace(/^[^\p{L}\p{N}]+/u, '');
+function sortItems(items, sort) {
+  if (sort === 'recent') return [...items].sort((a, b) => (b.added || 0) - (a.added || 0));
+  if (sort === 'az' || sort === 'za') {
+    const k = items.map(it => [sortName(it.name), it]);
+    k.sort((a, b) => collator.compare(a[0], b[0]) * (sort === 'za' ? -1 : 1));
+    return k.map(x => x[1]);
+  }
+  return items;
 }
 function posterCard(src, kind, it) {
   // image chargée seulement quand l'affiche arrive à l'écran (loading=lazy)
@@ -760,8 +1021,10 @@ function posterCard(src, kind, it) {
     h('div', { class: 't', title: it.name }, it.name));
 }
 function sheet(...kids) {
+  const onClose = typeof kids[kids.length - 1] === 'function' ? kids.pop() : null;
   const m = h('div', { class: 'modal', onclick: e => e.target === m && close() });
-  const close = () => { m.remove(); window.removeEventListener('keydown', esc); };
+  let closed = false;
+  const close = () => { if (closed) return; closed = true; m.remove(); window.removeEventListener('keydown', esc); if (onClose) onClose(); };
   const esc = e => { if (e.key === 'Escape' && !playerCleanup) close(); };
   window.addEventListener('keydown', esc);
   m.append(h('div', { class: 'sheet' }, h('button', { class: 'btn close', onclick: close }, '✕'), ...kids));
@@ -841,13 +1104,15 @@ function tabSearch(main) {
     const res = [];
     try {
       const live = await loadLive(src);
-      const ch = live.channels.filter(c => c.name.toLowerCase().includes(q)).slice(0, 60);
+      const adultLive = new Set(live.categories.filter(c => isAdult(c.name)).map(c => c.id));
+      const ch = live.channels.filter(c => c.name.toLowerCase().includes(q) && (parentalOpen || !adultLive.has(c.cat))).slice(0, 60);
       if (ch.length) res.push(h('h3', {}, 'Chaînes'), h('div', { class: 'col chans', style: { width: 'auto', maxWidth: '640px' } }, ch.map((c, i) =>
         h('div', { class: 'chan', onclick: () => openPlayer({ title: c.name, url: c.url, live: true, channels: ch, index: i, src }) }, h('span', { class: 'num' }, c.num), h('span', { class: 'nm' }, c.name)))));
       if (src.type === 'xtream') {
         for (const kind of ['movies', 'series']) {
           const d = await loadVod(src, kind);
-          const items = d.items.filter(it => it.name.toLowerCase().includes(q)).slice(0, 60);
+          const adultV = new Set(d.categories.filter(c => isAdult(c.name)).map(c => c.id));
+          const items = d.items.filter(it => it.name.toLowerCase().includes(q) && (parentalOpen || !adultV.has(it.cat))).slice(0, 60);
           if (items.length) res.push(h('h3', {}, kind === 'movies' ? 'Films' : 'Séries'), h('div', { class: 'grid', style: { padding: 0 } }, items.map(it => posterCard(src, kind, it))));
         }
       }

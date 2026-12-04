@@ -4,6 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const http = require('http');
+const https = require('https');
+const os = require('os');
 const { spawn } = require('child_process');
 let autoUpdater = null;
 let ffmpegPath = null;
@@ -68,6 +70,21 @@ function createWindow() {
   win.on('leave-full-screen', () => win.webContents.send('fullscreen', false));
 }
 
+// ---------- Dernier plantage ----------
+const crashFile = () => path.join(app.getPath('userData'), 'last-crash.json');
+function noteCrash(what) {
+  try { fs.writeFileSync(crashFile(), JSON.stringify({ when: new Date().toISOString(), what: String(what || '').slice(0, 2000), version: app.getVersion() })); } catch (e) {}
+}
+process.on('uncaughtException', e => noteCrash('Erreur interne : ' + ((e && e.stack) || e)));
+app.on('render-process-gone', (_e, wc, d) => {
+  noteCrash(`La fenêtre de Ktv s’est fermée de force (${d.reason}, code ${d.exitCode}).`);
+  if (d.reason !== 'clean-exit' && wc && !wc.isDestroyed()) setTimeout(() => { try { wc.reload(); } catch (e) {} }, 500);
+});
+app.on('child-process-gone', (_e, d) => {
+  if (d.reason !== 'clean-exit' && d.reason !== 'killed') noteCrash(`Le processus ${d.type} de Ktv s’est arrêté (${d.reason}, code ${d.exitCode}).`);
+});
+app.on('before-quit', () => { for (const t of taps.values()) closeTap(t); });
+
 app.on('second-instance', () => {
   if (win) {
     if (win.isMinimized()) win.restore();
@@ -100,6 +117,16 @@ app.whenReady().then(() => {
   });
   startMediaServer().then(port => (mediaPort = port)).catch(() => {});
   ipcMain.on('ktv:mediaPort', e => { e.returnValue = mediaPort; });
+  ipcMain.on('ktv:lastCrash', e => { try { e.returnValue = JSON.parse(fs.readFileSync(crashFile(), 'utf8')); } catch (err) { e.returnValue = null; } });
+  ipcMain.on('ktv:clearCrash', () => { try { fs.unlinkSync(crashFile()); } catch (e) {} });
+  ipcMain.on('ktv:noteCrash', (_e, what) => noteCrash(what));
+  ipcMain.handle('ktv:recs', () => listRecs());
+  ipcMain.handle('ktv:delRec', async (_e, f) => {
+    if (!inRecDir(f) || [...taps.values()].some(t => t.recFile === f)) return false;
+    try { await shell.trashItem(f); return true; } catch (e) { try { fs.unlinkSync(f); return true; } catch (e2) { return false; } }
+  });
+  ipcMain.on('ktv:openRecs', () => shell.openPath(recDir()));
+  cleanTemp();
   createWindow();
   setupUpdates();
 });
@@ -113,7 +140,7 @@ const LANGS = { fre: 'Français', fra: 'Français', fr: 'Français', eng: 'Angla
 function probe(url) {
   return new Promise(resolve => {
     if (!ffmpegPath) return resolve({ ok: false });
-    const p = spawn(ffmpegPath, ['-hide_banner', '-user_agent', IPTV_UA, '-i', url], { windowsHide: true });
+    const p = spawn(ffmpegPath, ['-hide_banner', ...(/^https?:/i.test(url) ? ['-user_agent', IPTV_UA] : []), '-i', url], { windowsHide: true });
     let err = '';
     p.stderr.on('data', d => { err += d; if (err.length > 300000) p.kill(); });
     const t = setTimeout(() => p.kill(), 20000);
@@ -148,13 +175,197 @@ function filterPath(s) {
   const l1 = s.replace(/[\\':]/g, m => '\\' + m);
   return l1.replace(/[\\'\[\],;]/g, m => '\\' + m);
 }
+
+// ---------- Direct : pause (différé) et enregistrements ----------
+// Une seule connexion au fournisseur : quand on met le direct sur pause ou qu'on enregistre,
+// Ktv garde le flux dans un fichier et le lecteur relit ce fichier (au rythme réel).
+const taps = new Map();
+function recDir() { const d = path.join(app.getPath('videos'), 'Ktv'); try { fs.mkdirSync(d, { recursive: true }); } catch (e) {} return d; }
+function inRecDir(f) { try { const r = path.resolve(String(f || '')); return r.toLowerCase().startsWith(recDir().toLowerCase() + path.sep.toLowerCase()) && /\.ts$/i.test(r); } catch (e) { return false; } }
+function cleanTemp() {
+  try { for (const f of fs.readdirSync(os.tmpdir())) if (/^ktv-shift-\w+\.ts$/.test(f)) fs.unlink(path.join(os.tmpdir(), f), () => {}); } catch (e) {}
+}
+function safeName(s) { return String(s || 'Chaîne').replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Chaîne'; }
+function stamp() { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}h${p(d.getMinutes())}`; }
+function listRecs() {
+  const d = recDir();
+  let out = [];
+  try {
+    out = fs.readdirSync(d).filter(f => /\.ts$/i.test(f)).map(f => {
+      const file = path.join(d, f);
+      const st = fs.statSync(file);
+      return { name: f.replace(/\.ts$/i, ''), file, size: st.size, when: st.mtimeMs, busy: [...taps.values()].some(t => t.recFile === file) };
+    });
+  } catch (e) {}
+  return out.sort((a, b) => b.when - a.when);
+}
+function openUrl(url, holder, cb, hops = 0) {
+  if (holder.closed) return;
+  const mod = /^https:/i.test(url) ? https : http;
+  let r;
+  try {
+    r = mod.get(url, { headers: { 'User-Agent': IPTV_UA, Accept: '*/*' } }, res => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && hops < 6) {
+        res.resume();
+        return openUrl(new URL(res.headers.location, url).toString(), holder, cb, hops + 1);
+      }
+      cb(null, res);
+    });
+  } catch (e) { return cb(e); }
+  holder.req = r;
+  r.setTimeout(20000, () => r.destroy(new Error('timeout')));
+  r.on('error', e => cb(e));
+}
+// premier paquet TS valide (0x47 tous les 188 octets)
+function syncIn(buf) {
+  for (let k = 0; k < Math.min(188, buf.length); k++) if (buf[k] === 0x47 && (k + 188 >= buf.length || buf[k + 188] === 0x47)) return k;
+  return 0;
+}
+function startRec(t, name) {
+  let file = path.join(recDir(), `${safeName(name || t.name)} ${stamp()}.ts`);
+  for (let n = 2; fs.existsSync(file); n++) file = file.replace(/( \(\d+\))?\.ts$/i, ` (${n}).ts`);
+  t.recFile = file;
+  t.recOut = fs.createWriteStream(file);
+  t.recOut.on('error', () => {});
+  t.recSynced = false;
+}
+function stopRec(t) {
+  if (!t.recOut) return null;
+  const f = t.recFile;
+  t.recOut.end();
+  t.recOut = null;
+  t.recFile = null;
+  return f;
+}
+function closeTap(t) {
+  if (t.closed) return;
+  t.closed = true;
+  clearInterval(t.timer);
+  try { if (t.req) t.req.destroy(); } catch (e) {}
+  stopRec(t);
+  t.out.end(() => t.tryDelete());
+  taps.delete(t.id);
+}
+function tapStart(url, name, rec) {
+  const id = crypto.randomBytes(6).toString('hex');
+  const file = path.join(os.tmpdir(), `ktv-shift-${id}.ts`);
+  const t = { id, url, name, file, bytes: 0, t0: Date.now(), index: [[0, 0]], view: true, closed: false, error: '', readers: 0, fails: 0, req: null, recOut: null, recFile: null };
+  t.out = fs.createWriteStream(file);
+  t.out.on('error', e => { t.error = 'Disque : ' + e.message; closeTap(t); });
+  t.tryDelete = () => { if (t.closed && t.readers <= 0) fs.unlink(file, () => {}); };
+  t.timer = setInterval(() => t.index.push([(Date.now() - t.t0) / 1000, t.bytes]), 1000);
+  let synced = false;
+  const connect = () => openUrl(url, t, (err, res) => {
+    if (t.closed) { if (res) res.destroy(); return; }
+    if (err || res.statusCode !== 200) {
+      if (res) res.resume();
+      if (++t.fails > 40) { t.error = err ? err.message : 'HTTP ' + res.statusCode; return closeTap(t); }
+      return setTimeout(connect, 1500);
+    }
+    res.on('data', chunk => {
+      if (t.closed) return;
+      if (!synced) { synced = true; chunk = chunk.subarray(syncIn(chunk)); }
+      t.fails = 0;
+      t.out.write(chunk);
+      if (t.recOut) {
+        if (!t.recSynced) { t.recSynced = true; chunk = chunk.subarray(syncIn(chunk)); }
+        t.recOut.write(chunk);
+      }
+      t.bytes += chunk.length;
+    });
+    // le direct a coupé : on se reconnecte
+    res.on('end', () => { if (!t.closed) setTimeout(connect, 800); });
+    res.on('error', () => {});
+  });
+  connect();
+  if (rec) startRec(t, name);
+  taps.set(id, t);
+  return t;
+}
+function byteAt(t, sec) {
+  const ix = t.index;
+  if (sec <= 0) return 0;
+  const last = ix[ix.length - 1];
+  if (sec >= last[0]) return t.bytes;
+  let lo = 0, hi = ix.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (ix[m][0] <= sec) lo = m; else hi = m; }
+  const [s0, b0] = ix[lo], [s1, b1] = ix[hi];
+  return Math.floor(b0 + ((b1 - b0) * (sec - s0)) / Math.max(0.001, s1 - s0));
+}
+// relit la mémoire à partir de « at » secondes, au rythme où elle a été reçue
+function serveShift(t, at, req, res) {
+  res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+  let fd = null, closed = false;
+  try { fd = fs.openSync(t.file, 'r'); } catch (e) { return res.end(); }
+  t.readers++;
+  const done = () => {
+    if (closed) return;
+    closed = true;
+    try { fs.closeSync(fd); } catch (e) {}
+    t.readers--;
+    t.tryDelete();
+  };
+  req.on('close', done);
+  res.on('close', done);
+  let pos = byteAt(t, at);
+  try { const b = Buffer.alloc(188 * 3); const n = fs.readSync(fd, b, 0, b.length, pos); pos += syncIn(b.subarray(0, n)); } catch (e) {}
+  const t0 = Date.now();
+  const buf = Buffer.alloc(512 * 1024);
+  const pump = () => {
+    if (closed) return;
+    const target = Math.min(t.bytes, byteAt(t, at + (Date.now() - t0) / 1000 + 3));
+    if (target > pos) {
+      fs.read(fd, buf, 0, Math.min(buf.length, target - pos), pos, (err, n) => {
+        if (closed) return;
+        if (err || !n) return setTimeout(pump, 200);
+        pos += n;
+        if (res.write(Buffer.from(buf.subarray(0, n)))) setImmediate(pump);
+        else res.once('drain', pump);
+      });
+    } else if (t.closed && pos >= t.bytes) { res.end(); done(); }
+    else setTimeout(pump, 150);
+  };
+  pump();
+}
+function tapRoute(u, req, res) {
+  const json = o => { res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(o)); };
+  const q = u.searchParams;
+  if (u.pathname === '/tap/start') {
+    const url = q.get('u') || '';
+    if (!/^https?:\/\//i.test(url)) return json({ ok: false, error: 'Adresse invalide' });
+    const t = tapStart(url, q.get('name') || '', q.get('rec') === '1');
+    return json({ ok: true, id: t.id, recFile: t.recFile });
+  }
+  const t = taps.get(q.get('id') || '');
+  if (u.pathname === '/shift.ts') {
+    if (!t) { res.writeHead(404); return res.end(); }
+    return serveShift(t, Number(q.get('at')) || 0, req, res);
+  }
+  if (!t) return json({ ok: false, error: 'Terminé' });
+  if (u.pathname === '/tap/info') return json({ ok: true, dur: (Date.now() - t.t0) / 1000, bytes: t.bytes, rec: !!t.recOut, recFile: t.recFile, error: t.error });
+  if (u.pathname === '/tap/set') {
+    let saved = null;
+    if (q.has('view')) t.view = q.get('view') === '1';
+    if (q.has('rec')) {
+      if (q.get('rec') === '1' && !t.recOut) startRec(t, q.get('name'));
+      else if (q.get('rec') !== '1') saved = stopRec(t);
+    }
+    const recFile = t.recFile;
+    if (!t.view && !t.recOut) closeTap(t);
+    return json({ ok: true, saved, recFile });
+  }
+  res.writeHead(404);
+  res.end();
+}
 const IMAGE_SUBS = /pgs|dvd_sub|dvb_sub|xsub|vobsub/i;
 function startMediaServer() {
   return new Promise((resolve, reject) => {
     const srv = http.createServer(async (req, res) => {
       const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname.startsWith('/tap/') || u.pathname === '/shift.ts') return tapRoute(u, req, res);
       const src = u.searchParams.get('u') || '';
-      if (!/^https?:\/\//i.test(src)) { res.writeHead(400); return res.end(); }
+      const web = /^https?:\/\//i.test(src);
+      if (!web && !inRecDir(src)) { res.writeHead(400); return res.end(); }
       if (u.pathname === '/probe') {
         const info = await probe(src);
         res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
@@ -167,7 +378,7 @@ function startMediaServer() {
       const sCodec = u.searchParams.get('sc') || '';
       const burn = sIdx !== null && sIdx !== '' && sIdx !== '-1';
       const copyVideo = u.searchParams.get('v') !== 'x264' && !burn;
-      const args = ['-hide_banner', '-loglevel', 'error', '-user_agent', IPTV_UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-fflags', '+genpts'];
+      const args = ['-hide_banner', '-loglevel', 'error', ...(web ? ['-user_agent', IPTV_UA, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'] : []), '-fflags', '+genpts'];
       if (t > 0) args.push('-ss', String(t));
       args.push('-i', src);
       if (burn && IMAGE_SUBS.test(sCodec)) {

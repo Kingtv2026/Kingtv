@@ -10,4 +10,10 @@ contextBridge.exposeInMainWorld('ktv', {
   checkUpdate: () => ipcRenderer.send('ktv:checkUpdate'),
   installUpdate: () => ipcRenderer.send('ktv:installUpdate'),
   mediaPort: () => ipcRenderer.sendSync('ktv:mediaPort'),
+  lastCrash: () => ipcRenderer.sendSync('ktv:lastCrash'),
+  clearCrash: () => ipcRenderer.send('ktv:clearCrash'),
+  noteCrash: what => ipcRenderer.send('ktv:noteCrash', String(what || '')),
+  recs: () => ipcRenderer.invoke('ktv:recs'),
+  delRec: f => ipcRenderer.invoke('ktv:delRec', f),
+  openRecs: () => ipcRenderer.send('ktv:openRecs'),
 });
