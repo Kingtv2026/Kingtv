@@ -224,14 +224,26 @@ function attach(video, url, live) {
   let inst = null;
   const low = url.split('?')[0].toLowerCase();
   if (low.endsWith('.m3u8') && window.Hls && Hls.isSupported()) {
-    inst = new Hls({ lowLatencyMode: false, maxBufferLength: 30 });
+    inst = new Hls({ lowLatencyMode: false, maxBufferLength: 60, liveSyncDurationCount: 4, enableWorker: true });
     inst.loadSource(url);
     inst.attachMedia(video);
     inst.on(Hls.Events.ERROR, (_e, d) => { if (d.fatal) video.dispatchEvent(new Event('ktverror')); });
     return () => inst.destroy();
   }
   if ((low.endsWith('.ts') || (live && !/\.(mp4|mkv|avi|mov|m4v|webm)$/.test(low))) && window.mpegts && mpegts.getFeatureList().mseLivePlayback) {
-    inst = mpegts.createPlayer({ type: 'mpegts', isLive: !!live, url }, { enableWorker: true, liveBufferLatencyChasing: !!live, lazyLoad: false, autoCleanupSourceBuffer: true });
+    // Lecture fluide plutôt que « collée au direct » : on garde quelques secondes de réserve
+    // et on ne saute jamais en avant pour rattraper le direct (c'est ce qui faisait saccader).
+    inst = mpegts.createPlayer({ type: 'mpegts', isLive: !!live, url }, {
+      enableWorker: true,
+      enableStashBuffer: true,
+      stashInitialSize: 1024 * 1024,
+      liveBufferLatencyChasing: false,
+      liveSync: false,
+      lazyLoad: false,
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 60,
+      autoCleanupMinBackwardDuration: 30,
+    });
     inst.attachMediaElement(video);
     inst.on(mpegts.Events.ERROR, () => video.dispatchEvent(new Event('ktverror')));
     inst.load();
