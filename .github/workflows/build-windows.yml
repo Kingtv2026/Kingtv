@@ -1,0 +1,46 @@
+name: Construire Ktv pour Windows
+
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/build-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            windows
+            .github
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Installer
+        working-directory: windows
+        run: npm install --no-audit --no-fund
+
+      - name: Construire l'installateur
+        working-directory: windows
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Publier Ktv-Setup.exe
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows
+          name: Ktv pour Windows
+          make_latest: false
+          body: |
+            Ktv pour Windows — version ${{ github.run_number }}.
+            Télécharge Ktv-Setup.exe et lance-le. Si Windows affiche « Windows a protégé votre ordinateur » : « Informations complémentaires » puis « Exécuter quand même ».
+          files: windows/dist/Ktv-Setup.exe
