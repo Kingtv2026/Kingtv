@@ -39,4 +39,6 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: Version ${{ github.run_number }}
+          make_latest: false   # version de test : tes clients la recevront quand tu cliques « Publier pour tous » dans le panneau
+          body: Version de test. Publiée pour tous depuis le panneau (onglet « Mises à jour Ktv »).
           files: build-app/android/app/build/outputs/apk/release/app-release.apk
